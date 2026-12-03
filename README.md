@@ -1,11 +1,22 @@
-<div align="center">
+# CutStage Studio
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Multi-layer screen recording and facecam video editor built with React, Vite, MediaPipe, and WebCodecs MP4 export.
 
-  <h1>Built with AI Studio</h2>
+## Local Development
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+```bash
+npm install
+npm run dev
+```
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Testing & Verification
 
-</div>
+```bash
+npm test
+npm run lint
+npm run build
+```
+
+## Production Deployment
+
+Run `npm run build` to generate the static `dist/` bundle. You can deploy `dist/` directly to Vercel, Netlify, Cloudflare Pages, or any static host (build command: `npm run build`, output directory: `dist`). All MediaPipe segmentation models and video export run 100% client-side in the browser with no external API keys required.

@@ -1,0 +1,6 @@
+{
+  "name": "CutStage Studio",
+  "description": "Multi-layer screen recording and AI facecam cutout studio with glitch-free background removal, auto-adjusting screen layout, and video export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

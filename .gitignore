@@ -1,0 +1,10 @@
+node_modules/
+build/
+dist/
+coverage/
+.playwright-cli/
+*.tsbuildinfo
+.DS_Store
+*.log
+.env*
+!.env.example
