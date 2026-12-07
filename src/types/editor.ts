@@ -41,8 +41,12 @@ export interface ScreenMediaSource {
   cornerRadius: number;
   shadow: boolean;
   manualScale: number;
+  manualWidthScale?: number;
   manualOffsetX: number;
   manualOffsetY: number;
+  contentZoom?: number;
+  contentPanX?: number;
+  contentPanY?: number;
 }
 
 export interface FacecamMediaSource {

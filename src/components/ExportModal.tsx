@@ -65,7 +65,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="export-dialog-title"
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
     >
       <div className="w-full max-w-md bg-[#111111] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden">
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
@@ -204,22 +204,29 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <video
                   src={result.url}
                   controls
-                  autoPlay
                   playsInline
-                  muted
-                  loop
+                  preload="auto"
                   className="w-full max-h-[210px] object-contain block"
                 />
               </div>
 
-              <a
-                href={result.url}
-                download={`cutstage-export.${result.extension}`}
-                className="w-full min-h-[44px] py-2.5 px-4 rounded-lg bg-[#00E5D6] hover:bg-[#28F2E4] text-black text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
-              >
-                <Download className="w-4 h-4" aria-hidden="true" />
-                <span>Download Video</span>
-              </a>
+              <div className="flex items-center gap-2">
+                <a
+                  href={result.url}
+                  download={`cutstage-export.${result.extension}`}
+                  className="flex-1 min-h-[44px] py-2.5 px-4 rounded-lg bg-[#00E5D6] hover:bg-[#28F2E4] text-black text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Download className="w-4 h-4" aria-hidden="true" />
+                  <span>Download Again</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={onStartExport}
+                  className="min-h-[44px] px-3.5 rounded-lg bg-[#1A1A1A] hover:bg-[#242424] border border-white/[0.1] text-xs font-medium text-neutral-200 transition-colors whitespace-nowrap"
+                >
+                  Re-export
+                </button>
+              </div>
             </div>
           )}
         </div>

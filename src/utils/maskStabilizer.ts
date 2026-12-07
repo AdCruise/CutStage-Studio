@@ -9,14 +9,17 @@ export interface MaskStabilizeOptions {
   temporalStability: number;
   /** Morphological closing radius (0..3) to seal pinholes inside hands/body */
   closingRadius: number;
+  /** Optional inward edge cleanup in pixels (0..2) to strip background fringe */
+  edgeTrimPx?: number;
 }
 
 export const DEFAULT_MASK_OPTIONS: MaskStabilizeOptions = {
-  threshold: 0.56,
+  threshold: 0.58,
   featherPx: 1,
   expandPx: 0,
   temporalStability: 0.72,
   closingRadius: 2,
+  edgeTrimPx: 0,
 };
 
 function clamp01(v: number): number {
@@ -184,12 +187,13 @@ export function createStabilizerWorkspace(width: number, height: number): Stabil
 
 /**
  * Runs a fast O(W*H), hand-protecting, shadow-free mask stabilization pass:
- * 1. Spatial Hysteresis Hand Gate: protects connected fingers/hands while stripping
- *    detached room clutter and wall shadows behind the speaker.
- * 2. Morphological closing seals interior pinholes inside outstretched hands/torso.
- * 3. Asymmetric temporal stabilization responds immediately to new hand motion
+ * 1. Tight spatial hysteresis hand gate: protects connected fingers/hands while stripping
+ *    room clutter, chair edges, and wall shadows behind the speaker.
+ * 2. Detached speck suppression outside the speaker core.
+ * 3. Morphological closing seals interior pinholes inside outstretched hands/torso.
+ * 4. Asymmetric temporal stabilization responds immediately to new hand motion
  *    while rejecting single-frame drop-outs/background flicker.
- * 4. Optional outward expansion + smooth feathering + alpha floor to kill dark edge halos.
+ * 5. Optional edge trim / expansion + smooth feathering + high alpha floor to wipe edge halos.
  */
 export function stabilizeForegroundMask(
   rawConfidence: Float32Array,
@@ -201,18 +205,18 @@ export function stabilizeForegroundMask(
   const len = width * height;
 
   const thresh = clamp01(options.threshold);
-  const seedLow = Math.max(0.18, thresh - 0.04);
-  const seedHigh = Math.min(0.95, thresh + 0.14);
+  const seedLow = Math.max(0.22, thresh);
+  const seedHigh = Math.min(0.95, thresh + 0.16);
 
-  // Hand-reach gate: identify strong core foreground (> 0.68) and dilate cleanly
-  // so outstretched fingers/arms stay crisp without catching broad wall shadows.
-  const handReachRadius = Math.max(2, Math.min(6, Math.round(Math.min(width, height) * 0.03)));
+  // Tight hand-reach gate: identify strong core foreground (>= 0.78) and dilate 2..3px
+  // so outstretched fingers stay crisp without pulling in room walls around head/shoulders.
+  const handReachRadius = Math.max(2, Math.min(3, Math.round(Math.min(width, height) * 0.018)));
   for (let i = 0; i < len; i++) {
-    bufB[i] = rawConfidence[i] >= 0.68 ? 1 : 0;
+    bufB[i] = rawConfidence[i] >= 0.78 ? 1 : 0;
   }
   morphPass(bufB, coreMask, width, height, handReachRadius, true, tmp, deque);
 
-  const handLow = Math.max(0.24, thresh - 0.22);
+  const handLow = Math.max(0.24, thresh - 0.21);
   const handHigh = Math.min(0.86, thresh - 0.04);
 
   for (let i = 0; i < len; i++) {
@@ -221,6 +225,22 @@ export function stabilizeForegroundMask(
       bufA[i] = smoothstepRamp(handLow, handHigh, raw);
     } else {
       bufA[i] = smoothstepRamp(seedLow, seedHigh, raw);
+    }
+  }
+
+  // Step 1b: Suppress isolated detached background specks outside speaker core
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const i = row + x;
+      if (bufA[i] > 0.05 && coreMask[i] <= 0.5) {
+        let support = 0;
+        if (bufA[i - 1] > 0.45) support++;
+        if (bufA[i + 1] > 0.45) support++;
+        if (bufA[i - width] > 0.45) support++;
+        if (bufA[i + width] > 0.45) support++;
+        if (support <= 1) bufA[i] = 0;
+      }
     }
   }
 
@@ -235,7 +255,7 @@ export function stabilizeForegroundMask(
   const stability = clamp01(options.temporalStability);
   if (workspace.hasPrev && stability > 0) {
     const fastAttack = 1 - stability * 0.12;
-    const slowDecay = 1 - stability * 0.76;
+    const slowDecay = 1 - stability * 0.72;
 
     for (let y = 0; y < height; y++) {
       const row = y * width;
@@ -266,9 +286,12 @@ export function stabilizeForegroundMask(
     workspace.hasPrev = true;
   }
 
-  // Step 4: Optional outward edge expansion
+  // Step 4: Optional inward edge trim (de-fringe) or outward hand expansion
+  const trimR = Math.max(0, Math.min(2, Math.round(options.edgeTrimPx ?? 0)));
   const expandR = Math.max(0, Math.round(options.expandPx));
-  if (expandR > 0) {
+  if (trimR > 0) {
+    morphPass(bufB, bufA, width, height, trimR, false, tmp, deque);
+  } else if (expandR > 0) {
     morphPass(bufB, bufA, width, height, expandR, true, tmp, deque);
   } else {
     bufA.set(bufB);
@@ -284,8 +307,8 @@ export function stabilizeForegroundMask(
 
   if (outRgba) {
     for (let i = 0; i < len; i++) {
-      // Suppress faint <14% alpha shadow haze around shoulders/hair for crisp studio blending
-      const clean = bufB[i] < 0.14 ? 0 : smoothstepRamp(0.14, 0.88, bufB[i]);
+      // Wipe faint <22% alpha wall/shadow haze cleanly to 0 for crisp background replacement
+      const clean = bufB[i] < 0.22 ? 0 : smoothstepRamp(0.22, 0.84, bufB[i]);
       const a = Math.round(clean * 255);
       const p = i * 4;
       outRgba[p] = 255;

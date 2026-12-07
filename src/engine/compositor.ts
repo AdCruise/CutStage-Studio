@@ -1,6 +1,7 @@
 import type { EditorProjectState } from '../types/editor';
 import {
   computeFacecamRect,
+  computeScreenSourceCrop,
   computeSmartScreenLayout,
   findSegmentAtTime,
   interpolateFacecamTransform,
@@ -24,7 +25,13 @@ export class StudioCompositor {
   private screenShadowCanvas: HTMLCanvasElement;
   private screenShadowCtx: CanvasRenderingContext2D;
   private screenShadowKey = '';
+  private lastScreenFrameCanvas: HTMLCanvasElement;
+  private lastScreenFrameCtx: CanvasRenderingContext2D;
+  private lastScreenFrameUrl = '';
+  private hasLastScreenFrame = false;
+  private lastFaceMediaUrl = '';
   private lastRenderTimeSec = -1;
+  private lastCanvasDimsKey = '';
 
   private smoothedScreenLayout: ScreenLayoutResult | null = null;
   public lastScreenLayout: ScreenLayoutResult = {
@@ -51,6 +58,11 @@ export class StudioCompositor {
     this.screenShadowCanvas.width = 640;
     this.screenShadowCanvas.height = 360;
     this.screenShadowCtx = this.screenShadowCanvas.getContext('2d')!;
+
+    this.lastScreenFrameCanvas = document.createElement('canvas');
+    this.lastScreenFrameCanvas.width = 960;
+    this.lastScreenFrameCanvas.height = 540;
+    this.lastScreenFrameCtx = this.lastScreenFrameCanvas.getContext('2d')!;
   }
 
   public snapLayoutImmediate(): void {
@@ -65,33 +77,57 @@ export class StudioCompositor {
     timeSec: number,
     media: MediaElementsPool,
     segmenter: FacecamSegmenterEngine,
-    options?: { showSelectionOverlay?: boolean; isDraggingFace?: boolean; immediateLayout?: boolean },
+    options?: {
+      showSelectionOverlay?: boolean;
+      selectedLayer?: 'facecam' | 'screen';
+      isDraggingFace?: boolean;
+      isPlaying?: boolean;
+      immediateLayout?: boolean;
+      fastExport?: boolean;
+      exportTimestampMs?: number;
+      screenFrameOverride?: CanvasImageSource | null;
+      screenOverrideW?: number;
+      screenOverrideH?: number;
+      faceFrameOverride?: CanvasImageSource | null;
+      faceOverrideW?: number;
+      faceOverrideH?: number;
+      bgFrameOverride?: CanvasImageSource | null;
+      bgOverrideW?: number;
+      bgOverrideH?: number;
+    },
   ): void {
-    // Reset temporal mask history if user scrubbed or looped to prevent ghost artifacts
-    if (this.lastRenderTimeSec >= 0 && Math.abs(timeSec - this.lastRenderTimeSec) > 0.35) {
-      segmenter.resetTemporalHistory();
+    // Reset temporal mask smoothing only on true scrubs/jumps while keeping cached frame fallback
+    if (this.lastRenderTimeSec >= 0 && Math.abs(timeSec - this.lastRenderTimeSec) > 0.65) {
+      segmenter.resetTemporalHistory(false);
     }
     this.lastRenderTimeSec = timeSec;
 
-    const activeBgSeg = findSegmentAtTime(state.background.segments, timeSec);
+    const evalTime =
+      state.duration > 0.02 && timeSec >= state.duration - 0.001
+        ? state.duration - 0.001
+        : timeSec;
+
+    const activeBgSeg = findSegmentAtTime(state.background.segments, evalTime);
     const activeScreenSeg =
-      state.screen.kind !== 'none' ? findSegmentAtTime(state.screen.segments, timeSec) : null;
+      state.screen.kind !== 'none' ? findSegmentAtTime(state.screen.segments, evalTime) : null;
     const activeFaceSeg =
-      state.facecam.kind !== 'none' ? findSegmentAtTime(state.facecam.segments, timeSec) : null;
+      state.facecam.kind !== 'none' ? findSegmentAtTime(state.facecam.segments, evalTime) : null;
     const hasActiveFacecam = Boolean(activeFaceSeg);
 
     // 1. LAYER 1: BACKGROUND (cached for static/blurred backgrounds, #000000 when deleted)
     if (activeBgSeg) {
-      this.drawBackground(ctx, canvasW, canvasH, state, media);
+      this.drawBackground(ctx, canvasW, canvasH, state, media, options?.bgFrameOverride, options?.bgOverrideW, options?.bgOverrideH);
     } else {
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, canvasW, canvasH);
     }
 
-    // Evaluate timed facecam transform (interpolates smoothly between keyframes)
-    const activeFaceTransform = options?.isDraggingFace
-      ? state.facecam.transform
-      : interpolateFacecamTransform(state.facecam.keyframes, state.facecam.transform, timeSec);
+    // Evaluate timed facecam transform (dynamically resolves shift sections & live Main layout)
+    const activeFaceTransform = interpolateFacecamTransform(
+      state.facecam.keyframes,
+      state.facecam.transform,
+      timeSec,
+    );
 
     // 2. COMPUTE SMART SCREEN LAYOUT (auto-expands if facecam is deleted/cut in this area)
     const targetScreenLayout = computeSmartScreenLayout({
@@ -102,11 +138,16 @@ export class StudioCompositor {
       faceAspect: state.facecam.aspect || 16 / 9,
       autoAdjust: state.autoAdjustScreen && hasActiveFacecam,
       manualScale: state.screen.manualScale,
+      manualWidthScale: state.screen.manualWidthScale ?? 1,
       manualOffsetX: state.screen.manualOffsetX,
       manualOffsetY: state.screen.manualOffsetY,
     });
 
-    if (options?.immediateLayout || !this.smoothedScreenLayout) {
+    const dimsKey = `${canvasW}x${canvasH}`;
+    const canvasDimsChanged = this.lastCanvasDimsKey !== dimsKey;
+    this.lastCanvasDimsKey = dimsKey;
+
+    if (options?.immediateLayout || canvasDimsChanged || !this.smoothedScreenLayout) {
       this.smoothedScreenLayout = targetScreenLayout;
     } else {
       this.smoothedScreenLayout = lerpScreenLayout(this.smoothedScreenLayout, targetScreenLayout, 0.24);
@@ -117,12 +158,31 @@ export class StudioCompositor {
     screenLayout.borderRadius = state.screen.cornerRadius * (refBasis / 1920);
     this.lastScreenLayout = { ...screenLayout };
 
-    // 3. LAYER 2: SCREEN RECORDING (only when screen clip is active in this segment)
-    if (activeScreenSeg) {
-      this.drawScreenLayer(ctx, canvasW, canvasH, state, media, screenLayout);
+    if ((state.screen.mediaUrl || '') !== this.lastScreenFrameUrl) {
+      this.lastScreenFrameUrl = state.screen.mediaUrl || '';
+      this.hasLastScreenFrame = false;
+    }
+    if ((state.facecam.mediaUrl || '') !== this.lastFaceMediaUrl) {
+      this.lastFaceMediaUrl = state.facecam.mediaUrl || '';
     }
 
-    // 4. LAYER 3: FACECAM CUTOUT (shadow-free, crisp blending over screen & backdrop)
+    // 3. LAYER 2: SCREEN RECORDING (only when screen clip is active in this segment)
+    if (activeScreenSeg) {
+      this.drawScreenLayer(
+        ctx,
+        canvasW,
+        canvasH,
+        state,
+        media,
+        screenLayout,
+        Boolean(options?.fastExport),
+        options?.screenFrameOverride,
+        options?.screenOverrideW,
+        options?.screenOverrideH,
+      );
+    }
+
+    // 4. LAYER 3: FACECAM CUTOUT (shadow-free, crisp blending + hold last valid frame across seeks so it never flashes)
     if (activeFaceSeg) {
       const faceRect = computeFacecamRect(canvasW, canvasH, activeFaceTransform, state.facecam.aspect || 16 / 9);
       this.lastFaceRect = {
@@ -132,38 +192,71 @@ export class StudioCompositor {
         height: faceRect.height,
       };
 
-      if (state.facecam.kind === 'video' && media.facecamVideo && media.facecamVideo.readyState >= 2) {
-        const faceSource = media.facecamVideo;
-        const faceSrcW = media.facecamVideo.videoWidth || 960;
-        const faceSrcH = media.facecamVideo.videoHeight || 540;
-        const frameKey = `vid:${state.facecam.mediaUrl || ''}:${Math.round(media.facecamVideo.currentTime * 1000)}`;
+      if (state.facecam.kind === 'video' && (options?.faceFrameOverride || media.facecamVideo)) {
+        let cutoutToDraw: HTMLCanvasElement | null = null;
+        if (options?.faceFrameOverride) {
+          const faceSrcW = options.faceOverrideW || 960;
+          const faceSrcH = options.faceOverrideH || 540;
+          const exportTs = options.exportTimestampMs ?? Math.round(timeSec * 1000);
+          const frameKey = `exp:${state.facecam.mediaUrl || ''}:${exportTs}`;
 
-        const cutoutCanvas = segmenter.renderCutout(faceSource, faceSrcW, faceSrcH, {
-          cutoutEnabled: state.facecam.cutoutEnabled,
-          cutoutMode: state.facecam.cutoutMode,
-          chromaColor: state.facecam.chromaColor,
-          chromaTolerance: state.facecam.chromaTolerance,
-          maskOptions: state.facecam.maskOptions,
-          mirror: state.facecam.mirror,
-          frameKey,
-        });
+          cutoutToDraw = segmenter.renderCutout(options.faceFrameOverride, faceSrcW, faceSrcH, {
+            cutoutEnabled: state.facecam.cutoutEnabled,
+            cutoutMode: state.facecam.cutoutMode,
+            chromaColor: state.facecam.chromaColor,
+            chromaTolerance: state.facecam.chromaTolerance,
+            maskOptions: state.facecam.maskOptions,
+            mirror: state.facecam.mirror,
+            frameKey,
+            fastMode: Boolean(options?.fastExport),
+            maskTimestampMs: exportTs,
+          });
+        } else if (media.facecamVideo && media.facecamVideo.readyState >= 2) {
+          const faceSource = media.facecamVideo;
+          const faceSrcW = media.facecamVideo.videoWidth || 960;
+          const faceSrcH = media.facecamVideo.videoHeight || 540;
+          const videoTsMs = Math.round(media.facecamVideo.currentTime * 1000);
+          const frameKey = `vid:${state.facecam.mediaUrl || ''}:${videoTsMs}`;
 
-        ctx.save();
-        if (!state.facecam.cutoutEnabled) {
-          ctx.beginPath();
-          ctx.roundRect(faceRect.x, faceRect.y, faceRect.width, faceRect.height, 14 * (refBasis / 1920));
-          ctx.clip();
+          cutoutToDraw = segmenter.renderCutout(faceSource, faceSrcW, faceSrcH, {
+            cutoutEnabled: state.facecam.cutoutEnabled,
+            cutoutMode: state.facecam.cutoutMode,
+            chromaColor: state.facecam.chromaColor,
+            chromaTolerance: state.facecam.chromaTolerance,
+            maskOptions: state.facecam.maskOptions,
+            mirror: state.facecam.mirror,
+            frameKey,
+            fastMode: Boolean(options?.fastExport),
+            isPlaying: Boolean(options?.isPlaying),
+            maskTimestampMs: options?.fastExport ? options.exportTimestampMs : videoTsMs,
+          });
+        } else {
+          // Video is temporarily seeking — draw last decoded cutout instead of flashing invisible!
+          cutoutToDraw = segmenter.getLastCutoutCanvas();
         }
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(cutoutCanvas, faceRect.x, faceRect.y, faceRect.width, faceRect.height);
-        ctx.restore();
+
+        if (cutoutToDraw) {
+          ctx.save();
+          if (!state.facecam.cutoutEnabled) {
+            ctx.beginPath();
+            ctx.roundRect(faceRect.x, faceRect.y, faceRect.width, faceRect.height, 14 * (refBasis / 1920));
+            ctx.clip();
+          }
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = options?.fastExport ? 'medium' : 'high';
+          ctx.drawImage(cutoutToDraw, faceRect.x, faceRect.y, faceRect.width, faceRect.height);
+          ctx.restore();
+        }
       }
 
       // 5. INTERACTIVE CAPCUT-STYLE SELECTION OVERLAY (never rendered in final export!)
-      if (options?.showSelectionOverlay) {
+      if (options?.showSelectionOverlay && options.selectedLayer !== 'screen') {
         this.drawSelectionOverlay(ctx, faceRect, options.isDraggingFace ?? false);
       }
+    }
+
+    if (options?.showSelectionOverlay && options.selectedLayer === 'screen' && activeScreenSeg) {
+      this.drawScreenSelectionOverlay(ctx, screenLayout, options.isDraggingFace ?? false);
     }
   }
 
@@ -173,9 +266,14 @@ export class StudioCompositor {
     canvasH: number,
     state: EditorProjectState,
     media: MediaElementsPool,
+    bgFrameOverride?: CanvasImageSource | null,
+    bgOverrideW?: number,
+    bgOverrideH?: number,
   ): void {
     const bg = state.background;
-    const isVideoBg = bg.kind === 'video' && media.bgVideo && media.bgVideo.readyState >= 2;
+    const isVideoBg =
+      bg.kind === 'video' &&
+      (Boolean(bgFrameOverride) || (Boolean(media.bgVideo) && media.bgVideo!.readyState >= 2));
 
     if (!isVideoBg) {
       const imgReady =
@@ -206,7 +304,11 @@ export class StudioCompositor {
       return;
     }
 
-    this.paintBackgroundSurface(ctx, canvasW, canvasH, state, media.bgVideo);
+    if (bgFrameOverride) {
+      this.paintBackgroundSurface(ctx, canvasW, canvasH, state, bgFrameOverride, bgOverrideW, bgOverrideH);
+    } else {
+      this.paintBackgroundSurface(ctx, canvasW, canvasH, state, media.bgVideo);
+    }
   }
 
   private paintBackgroundSurface(
@@ -214,15 +316,29 @@ export class StudioCompositor {
     canvasW: number,
     canvasH: number,
     state: EditorProjectState,
-    mediaEl: HTMLVideoElement | HTMLImageElement | null,
+    mediaEl: CanvasImageSource | null,
+    explicitW?: number,
+    explicitH?: number,
   ): void {
     const bg = state.background;
     ctx.save();
 
     let drawnMedia = false;
     if (mediaEl) {
-      const srcW = mediaEl instanceof HTMLVideoElement ? mediaEl.videoWidth : mediaEl.naturalWidth;
-      const srcH = mediaEl instanceof HTMLVideoElement ? mediaEl.videoHeight : mediaEl.naturalHeight;
+      const srcW =
+        explicitW ||
+        (mediaEl instanceof HTMLVideoElement
+          ? mediaEl.videoWidth
+          : mediaEl instanceof HTMLImageElement
+            ? mediaEl.naturalWidth
+            : 0);
+      const srcH =
+        explicitH ||
+        (mediaEl instanceof HTMLVideoElement
+          ? mediaEl.videoHeight
+          : mediaEl instanceof HTMLImageElement
+            ? mediaEl.naturalHeight
+            : 0);
       if (srcW > 0 && srcH > 0) {
         const scale = Math.max(canvasW / srcW, canvasH / srcH);
         const dw = srcW * scale;
@@ -267,15 +383,22 @@ export class StudioCompositor {
     state: EditorProjectState,
     media: MediaElementsPool,
     layout: ScreenLayoutResult,
+    fastExport = false,
+    screenFrameOverride?: CanvasImageSource | null,
+    screenOverrideW?: number,
+    screenOverrideH?: number,
   ): void {
     const { x, y, width, height, borderRadius } = layout;
-    const hasScreenMedia =
-      (state.screen.kind === 'video' && media.screenVideo && media.screenVideo.readyState >= 2) ||
-      (state.screen.kind === 'image' &&
+    const hasOverride = Boolean(state.screen.kind === 'video' && screenFrameOverride);
+    const videoReady = Boolean(state.screen.kind === 'video' && media.screenVideo && media.screenVideo.readyState >= 2);
+    const videoCachedFallback = Boolean(state.screen.kind === 'video' && media.screenVideo && this.hasLastScreenFrame);
+    const imageReady = Boolean(
+      state.screen.kind === 'image' &&
         media.screenImage &&
         media.screenImage.complete &&
-        media.screenImage.naturalWidth > 0);
-    if (!hasScreenMedia) return;
+        media.screenImage.naturalWidth > 0,
+    );
+    if (!hasOverride && !videoReady && !videoCachedFallback && !imageReady) return;
 
     if (state.screen.shadow) {
       const shadowKey = `${canvasW}x${canvasH}|${Math.round(x)},${Math.round(y)},${Math.round(width)},${Math.round(height)},${Math.round(borderRadius)}`;
@@ -308,17 +431,57 @@ export class StudioCompositor {
     ctx.roundRect(x, y, width, height, borderRadius);
     ctx.clip();
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = fastExport ? 'medium' : 'high';
 
-    if (state.screen.kind === 'video' && media.screenVideo && media.screenVideo.readyState >= 2) {
-      ctx.drawImage(media.screenVideo, x, y, width, height);
-    } else if (
-      state.screen.kind === 'image' &&
-      media.screenImage &&
-      media.screenImage.complete &&
-      media.screenImage.naturalWidth > 0
-    ) {
-      ctx.drawImage(media.screenImage, x, y, width, height);
+    if (hasOverride && screenFrameOverride) {
+      const crop = computeScreenSourceCrop(
+        screenOverrideW || 1920,
+        screenOverrideH || 1080,
+        state.screen.contentZoom ?? 1,
+        state.screen.contentPanX ?? 0,
+        state.screen.contentPanY ?? 0,
+      );
+      ctx.drawImage(screenFrameOverride, crop.sx, crop.sy, crop.sw, crop.sh, x, y, width, height);
+    } else if (videoReady && media.screenVideo) {
+      const sv = media.screenVideo;
+      if (!fastExport) {
+        const cw = Math.min(1280, Math.max(320, sv.videoWidth || 960));
+        const ch = Math.min(720, Math.max(180, sv.videoHeight || 540));
+        if (this.lastScreenFrameCanvas.width !== cw || this.lastScreenFrameCanvas.height !== ch) {
+          this.lastScreenFrameCanvas.width = cw;
+          this.lastScreenFrameCanvas.height = ch;
+        }
+        this.lastScreenFrameCtx.drawImage(sv, 0, 0, cw, ch);
+        this.hasLastScreenFrame = true;
+      }
+      const crop = computeScreenSourceCrop(
+        sv.videoWidth || 1920,
+        sv.videoHeight || 1080,
+        state.screen.contentZoom ?? 1,
+        state.screen.contentPanX ?? 0,
+        state.screen.contentPanY ?? 0,
+      );
+      ctx.drawImage(sv, crop.sx, crop.sy, crop.sw, crop.sh, x, y, width, height);
+    } else if (videoCachedFallback) {
+      const cached = this.lastScreenFrameCanvas;
+      const crop = computeScreenSourceCrop(
+        cached.width,
+        cached.height,
+        state.screen.contentZoom ?? 1,
+        state.screen.contentPanX ?? 0,
+        state.screen.contentPanY ?? 0,
+      );
+      ctx.drawImage(cached, crop.sx, crop.sy, crop.sw, crop.sh, x, y, width, height);
+    } else if (imageReady && media.screenImage) {
+      const si = media.screenImage;
+      const crop = computeScreenSourceCrop(
+        si.naturalWidth,
+        si.naturalHeight,
+        state.screen.contentZoom ?? 1,
+        state.screen.contentPanX ?? 0,
+        state.screen.contentPanY ?? 0,
+      );
+      ctx.drawImage(si, crop.sx, crop.sy, crop.sw, crop.sh, x, y, width, height);
     }
 
     // Crisp subtle inner bezel stroke
@@ -371,6 +534,55 @@ export class StudioCompositor {
     for (const [cx, cy] of corners) {
       ctx.beginPath();
       ctx.arc(cx, cy, handleSize / 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawScreenSelectionOverlay(
+    ctx: CanvasRenderingContext2D,
+    layout: ScreenLayoutResult,
+    isDragging: boolean,
+  ): void {
+    ctx.save();
+    const cw = ctx.canvas.width;
+    const ch = ctx.canvas.height;
+    const bx = Math.max(6, layout.x);
+    const by = Math.max(6, layout.y);
+    const br = Math.min(cw - 6, layout.x + layout.width);
+    const bb = Math.min(ch - 6, layout.y + layout.height);
+    const bw = Math.max(24, br - bx);
+    const bh = Math.max(24, bb - by);
+
+    ctx.strokeStyle = isDragging ? '#00E5D6' : 'rgba(0, 229, 214, 0.85)';
+    ctx.lineWidth = isDragging ? 2.5 : 1.75;
+    ctx.setLineDash(isDragging ? [] : [6, 4]);
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.setLineDash([]);
+
+    // Corner resize handles (scale whole screen bolder/smaller)
+    const corners = [
+      [bx, by],
+      [bx + bw, by],
+      [bx, by + bh],
+      [bx + bw, by + bh],
+    ];
+    ctx.fillStyle = '#FFFFFF';
+    ctx.strokeStyle = '#00E5D6';
+    ctx.lineWidth = 2.5;
+    for (const [cx, cy] of corners) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Side width-adjust pills (make wider / narrower)
+    const midY = by + bh / 2;
+    for (const ex of [bx, bx + bw]) {
+      ctx.beginPath();
+      ctx.roundRect(ex - 3.5, midY - 13, 7, 26, 3.5);
       ctx.fill();
       ctx.stroke();
     }

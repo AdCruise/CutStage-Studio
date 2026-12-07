@@ -15,21 +15,32 @@ import { DEFAULT_MASK_OPTIONS } from './utils/maskStabilizer';
 import {
   clamp,
   clampFacecamTransform,
+  clampScreenManualAdjust,
+  computeCircularDrift,
   computeMaxTimelineEnd,
+  createAutoReturnShiftSection,
   deleteSegmentById,
+  deleteShiftSection,
+  doesTrackExceedSource,
+  findActiveShiftSection,
   findSegmentAtTime,
   getAspectRatioValue,
   getCanvasDimensions,
+  getShiftSections,
   getSourceTimeForTimeline,
   interpolateFacecamTransform,
-  removeKeyframe,
+  moveSegmentInTrack,
+  resolveLoopedSourceTime,
   rippleDeleteRange,
   rippleDeleteSegment,
+  setShiftReturnTimeAtPlayhead,
   shiftKeyframesForRippleDelete,
   snapFacecamPreset,
   splitSegmentsAt,
+  trimSegmentEdge,
   trimSegmentsToDuration,
-  upsertKeyframe,
+  updateMainTransformInKeyframes,
+  updateShiftKeyframeById,
   type AspectMode,
   type FacecamTransform,
 } from './utils/compositorMath';
@@ -42,12 +53,45 @@ import { PreviewCanvas } from './components/PreviewCanvas';
 import { TimelinePanel, type SelectedTimelineTarget } from './components/TimelinePanel';
 import { FullscreenModal } from './components/FullscreenModal';
 import { ExportModal } from './components/ExportModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { QuickGuideButton } from './components/QuickGuideButton';
 
 function cloneProjectState(state: EditorProjectState): EditorProjectState {
   if (typeof structuredClone === 'function') {
     return structuredClone(state);
   }
   return JSON.parse(JSON.stringify(state)) as EditorProjectState;
+}
+
+const pendingSeekTargets = new WeakMap<HTMLVideoElement, number>();
+
+function coalescedSeekVideo(vid: HTMLVideoElement, targetSec: number): void {
+  const safeDur = Number.isFinite(vid.duration) && vid.duration > 0 ? Math.max(0.05, vid.duration - 0.03) : targetSec;
+  const clamped = Math.min(safeDur, Math.max(0, targetSec));
+  if (Math.abs(vid.currentTime - clamped) < 0.03 && !vid.seeking) return;
+
+  if (vid.seeking) {
+    pendingSeekTargets.set(vid, clamped);
+    return;
+  }
+
+  const onSeeked = () => {
+    vid.removeEventListener('seeked', onSeeked);
+    const queued = pendingSeekTargets.get(vid);
+    if (typeof queued === 'number') {
+      pendingSeekTargets.delete(vid);
+      if (Math.abs(vid.currentTime - queued) >= 0.03) {
+        coalescedSeekVideo(vid, queued);
+      }
+    }
+  };
+  vid.addEventListener('seeked', onSeeked, { once: true });
+  try {
+    vid.currentTime = clamped;
+  } catch {
+    vid.removeEventListener('seeked', onSeeked);
+  }
 }
 
 function createInitialState(): EditorProjectState {
@@ -72,6 +116,7 @@ function createInitialState(): EditorProjectState {
       cornerRadius: 20,
       shadow: true,
       manualScale: 1,
+      manualWidthScale: 1,
       manualOffsetX: 0,
       manualOffsetY: 0,
     },
@@ -90,7 +135,7 @@ function createInitialState(): EditorProjectState {
       chromaColor: '#00c853',
       chromaTolerance: 0.35,
       transform: initialTransform,
-      keyframes: [{ id: 'kf_0', time: 0, transform: initialTransform }],
+      keyframes: [{ id: 'kf_0', time: 0, transform: initialTransform, returnsToMain: true }],
       maskOptions: { ...DEFAULT_MASK_OPTIONS },
       mirror: false,
       shadow: false,
@@ -104,6 +149,9 @@ export default function App() {
   const [project, setProject] = useState<EditorProjectState>(createInitialState);
   const [activeTab, setActiveTab] = useState<DockTab>('media');
   const [dockOpen, setDockOpen] = useState(true);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(true);
+  const [screenUploading, setScreenUploading] = useState(false);
+  const [faceUploading, setFaceUploading] = useState(false);
   const [undoStack, setUndoStack] = useState<EditorProjectState[]>([]);
   const [redoStack, setRedoStack] = useState<EditorProjectState[]>([]);
   const [selectedTarget, setSelectedTarget] = useState<SelectedTimelineTarget | null>(null);
@@ -112,6 +160,7 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [showGuides, setShowGuides] = useState(true);
   const [isDraggingFace, setIsDraggingFace] = useState(false);
+  const [selectedCanvasLayer, setSelectedCanvasLayer] = useState<'facecam' | 'screen'>('facecam');
   const [segmenterReady, setSegmenterReady] = useState(false);
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
@@ -154,6 +203,9 @@ export default function App() {
   const isDraggingRef = useRef(isDraggingFace);
   isDraggingRef.current = isDraggingFace;
 
+  const selectedCanvasLayerRef = useRef(selectedCanvasLayer);
+  selectedCanvasLayerRef.current = selectedCanvasLayer;
+
   const fullscreenOpenRef = useRef(fullscreenOpen);
   fullscreenOpenRef.current = fullscreenOpen;
 
@@ -164,13 +216,13 @@ export default function App() {
 
   const segmenterRef = useRef<FacecamSegmenterEngine | null>(null);
   const compositorRef = useRef<StudioCompositor | null>(null);
+  const mediaHostRef = useRef<HTMLDivElement | null>(null);
   const mediaPoolRef = useRef<MediaElementsPool>({
     screenVideo: null,
     screenImage: null,
     facecamVideo: null,
     bgVideo: null,
     bgImage: null,
-    demoPresenterImg: null,
   });
 
   const applyProjectEdit = useCallback(
@@ -243,22 +295,42 @@ export default function App() {
   useEffect(() => {
     const bg = project.background;
     if ((bg.kind === 'image' || bg.kind === 'preset-pink') && bg.mediaUrl) {
+      const oldBg = mediaPoolRef.current.bgVideo;
+      if (oldBg) {
+        oldBg.pause();
+        oldBg.remove();
+      }
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.src = bg.mediaUrl;
       mediaPoolRef.current.bgImage = img;
       mediaPoolRef.current.bgVideo = null;
     } else if (bg.kind === 'video' && bg.mediaUrl) {
-      const vid = document.createElement('video');
-      vid.src = bg.mediaUrl;
-      vid.loop = true;
-      vid.muted = true;
-      vid.playsInline = true;
-      vid.preload = 'auto';
-      vid.play().catch(() => {});
-      mediaPoolRef.current.bgVideo = vid;
+      if (mediaPoolRef.current.bgVideo?.src !== bg.mediaUrl) {
+        const oldBg = mediaPoolRef.current.bgVideo;
+        if (oldBg) {
+          oldBg.pause();
+          oldBg.remove();
+        }
+        const vid = document.createElement('video');
+        vid.src = bg.mediaUrl;
+        vid.loop = true;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = 'auto';
+        vid.style.width = '2px';
+        vid.style.height = '2px';
+        mediaHostRef.current?.appendChild(vid);
+        vid.play().catch(() => {});
+        mediaPoolRef.current.bgVideo = vid;
+      }
       mediaPoolRef.current.bgImage = null;
     } else {
+      const oldBg = mediaPoolRef.current.bgVideo;
+      if (oldBg) {
+        oldBg.pause();
+        oldBg.remove();
+      }
       mediaPoolRef.current.bgImage = null;
       mediaPoolRef.current.bgVideo = null;
     }
@@ -267,15 +339,25 @@ export default function App() {
   // Sync screen media pool + thumbnails with state (supports delete & undo/redo cleanly without duplicate work)
   useEffect(() => {
     const scr = project.screen;
-    if (scr.kind === 'none' || scr.kind === 'demo') {
+    if (scr.kind === 'none') {
       screenFilmstripAbortRef.current?.abort();
       screenThumbsUrlRef.current = undefined;
+      const oldSv = mediaPoolRef.current.screenVideo;
+      if (oldSv) {
+        oldSv.pause();
+        oldSv.remove();
+      }
       mediaPoolRef.current.screenVideo = null;
       mediaPoolRef.current.screenImage = null;
       setScreenThumbs([]);
     } else if (scr.kind === 'image' && scr.mediaUrl) {
       screenFilmstripAbortRef.current?.abort();
       screenThumbsUrlRef.current = scr.mediaUrl;
+      const oldSv = mediaPoolRef.current.screenVideo;
+      if (oldSv) {
+        oldSv.pause();
+        oldSv.remove();
+      }
       if (mediaPoolRef.current.screenImage?.src !== scr.mediaUrl) {
         const img = new Image();
         img.onload = () => {
@@ -287,12 +369,20 @@ export default function App() {
       setScreenThumbs(Array(6).fill(scr.mediaUrl));
     } else if (scr.kind === 'video' && scr.mediaUrl) {
       if (mediaPoolRef.current.screenVideo?.src !== scr.mediaUrl) {
+        const oldSv = mediaPoolRef.current.screenVideo;
+        if (oldSv) {
+          oldSv.pause();
+          oldSv.remove();
+        }
         const vid = document.createElement('video');
         vid.src = scr.mediaUrl;
         vid.playsInline = true;
         vid.preload = 'metadata';
         vid.muted = scr.muted;
         vid.volume = scr.volume;
+        vid.style.width = '2px';
+        vid.style.height = '2px';
+        mediaHostRef.current?.appendChild(vid);
         vid.onloadedmetadata = () => {
           vid.onloadedmetadata = null;
           vid.preload = 'auto';
@@ -308,7 +398,8 @@ export default function App() {
         screenFilmstripAbortRef.current?.abort();
         const controller = new AbortController();
         screenFilmstripAbortRef.current = controller;
-        extractVideoFilmstrip(scr.mediaUrl, scr.duration || 18, 6, controller.signal, (partial) => {
+        const thumbCount = Math.max(8, Math.min(16, Math.round((scr.duration || 18) / 4)));
+        extractVideoFilmstrip(scr.mediaUrl, scr.duration || 18, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && partial.length > 0) setScreenThumbs(partial);
         }).catch(() => {});
       }
@@ -318,22 +409,34 @@ export default function App() {
   // Sync facecam media pool + thumbnails with state (supports delete & undo/redo cleanly without duplicate work)
   useEffect(() => {
     const fc = project.facecam;
-    if (fc.kind === 'none' || fc.kind === 'demo') {
+    if (fc.kind === 'none') {
       facecamFilmstripAbortRef.current?.abort();
       facecamThumbsUrlRef.current = undefined;
+      const oldFv = mediaPoolRef.current.facecamVideo;
+      if (oldFv) {
+        oldFv.pause();
+        oldFv.remove();
+      }
       mediaPoolRef.current.facecamVideo = null;
       setFacecamThumbs([]);
     } else if (fc.kind === 'video' && fc.mediaUrl) {
       if (mediaPoolRef.current.facecamVideo?.src !== fc.mediaUrl) {
+        const oldFv = mediaPoolRef.current.facecamVideo;
+        if (oldFv) {
+          oldFv.pause();
+          oldFv.remove();
+        }
         const vid = document.createElement('video');
         vid.src = fc.mediaUrl;
         vid.playsInline = true;
         vid.preload = 'metadata';
         vid.muted = fc.muted;
         vid.volume = fc.volume;
+        vid.style.width = '2px';
+        vid.style.height = '2px';
+        mediaHostRef.current?.appendChild(vid);
         vid.onloadedmetadata = () => {
           vid.onloadedmetadata = null;
-          vid.preload = 'auto';
           segmenterRef.current?.resetTemporalHistory();
           mediaPoolRef.current.facecamVideo = vid;
           vid.currentTime = Math.min(vid.duration || 0, currentTimeRef.current);
@@ -346,7 +449,8 @@ export default function App() {
         facecamFilmstripAbortRef.current?.abort();
         const controller = new AbortController();
         facecamFilmstripAbortRef.current = controller;
-        extractVideoFilmstrip(fc.mediaUrl, fc.duration || 18, 6, controller.signal, (partial) => {
+        const thumbCount = Math.max(8, Math.min(16, Math.round((fc.duration || 18) / 4)));
+        extractVideoFilmstrip(fc.mediaUrl, fc.duration || 18, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && partial.length > 0) setFacecamThumbs(partial);
         }).catch(() => {});
       }
@@ -366,57 +470,84 @@ export default function App() {
     }
   }, [project.screen.volume, project.screen.muted, project.facecam.volume, project.facecam.muted]);
 
-  // Main 60fps canvas render loop
+  // Main 60fps canvas render loop (paused completely while exporting for maximum encode speed)
   useEffect(() => {
+    if (isExporting) return;
     let rafId = 0;
     let lastFrameTime = performance.now();
     let lastUiSyncTime = 0;
 
     const tick = (now: number) => {
-      const dt = Math.min(0.1, (now - lastFrameTime) / 1000);
+      if (isExportingRef.current) return;
+      const dt = Math.min(0.05, Math.max(0, (now - lastFrameTime) / 1000));
       lastFrameTime = now;
 
       const state = projectRef.current;
       if (isPlayingRef.current) {
+        // Strictly monotonic clock eliminates micro-backwards time jumps and layout/decoder shaking
         let nextTime = currentTimeRef.current + dt;
+
+        const sv = mediaPoolRef.current.screenVideo;
+        const fv = mediaPoolRef.current.facecamVideo;
+
         if (nextTime >= state.duration) {
           nextTime = 0;
-          const sv = mediaPoolRef.current.screenVideo;
-          const fv = mediaPoolRef.current.facecamVideo;
-          if (sv) sv.currentTime = getSourceTimeForTimeline(state.screen.segments, 0) ?? 0;
-          if (fv) fv.currentTime = getSourceTimeForTimeline(state.facecam.segments, 0) ?? 0;
+          if (sv) {
+            try { sv.playbackRate = 1; } catch { /* ignore */ }
+            coalescedSeekVideo(sv, getSourceTimeForTimeline(state.screen.segments, 0) ?? 0);
+          }
+          if (fv) {
+            try { fv.playbackRate = 1; } catch { /* ignore */ }
+            coalescedSeekVideo(fv, getSourceTimeForTimeline(state.facecam.segments, 0) ?? 0);
+          }
         }
         currentTimeRef.current = nextTime;
 
-        // Keep HTML5 <video> elements synced across split/ripple-cut jumps
-        const sv = mediaPoolRef.current.screenVideo;
-        if (sv && state.screen.kind === 'video') {
-          const scrSrc = getSourceTimeForTimeline(state.screen.segments, nextTime);
-          if (scrSrc === null) {
-            if (!sv.paused) sv.pause();
-          } else {
-            if (sv.paused) sv.play().catch(() => {});
-            const targetT = Math.min(Math.max(0, (sv.duration || scrSrc) - 0.03), scrSrc);
-            if (!sv.seeking && Math.abs(sv.currentTime - targetT) > 0.24) {
-              sv.currentTime = targetT;
-            }
+        const syncTrackVideo = (vid: HTMLVideoElement | null, kind: string, segments: EditorProjectState['screen']['segments']) => {
+          if (!vid || kind !== 'video') return;
+          const rawSrcT = getSourceTimeForTimeline(segments, nextTime);
+          if (rawSrcT === null) {
+            if (!vid.paused) vid.pause();
+            return;
           }
-        }
+          const mediaDur = Number.isFinite(vid.duration) && vid.duration > 0.1 ? vid.duration : 0;
+          const shouldLoop = mediaDur > 0 && doesTrackExceedSource(segments, mediaDur);
+          if (vid.loop !== shouldLoop) vid.loop = shouldLoop;
 
-        const fv = mediaPoolRef.current.facecamVideo;
-        if (fv && state.facecam.kind === 'video') {
-          const fcSrc = getSourceTimeForTimeline(state.facecam.segments, nextTime);
-          if (fcSrc === null) {
-            if (!fv.paused) fv.pause();
-          } else {
-            if (fv.paused) fv.play().catch(() => {});
-            const targetT = Math.min(Math.max(0, (fv.duration || fcSrc) - 0.03), fcSrc);
-            if (!fv.seeking && Math.abs(fv.currentTime - targetT) > 0.24) {
-              fv.currentTime = targetT;
-              segmenterRef.current?.resetTemporalHistory();
-            }
+          const { targetSec, looped, cycleDur } = resolveLoopedSourceTime(rawSrcT, mediaDur);
+          const isLoopActive = shouldLoop || looped;
+          const atNonLoopEnd = !isLoopActive && mediaDur > 0 && targetSec >= mediaDur - 0.08;
+
+          if (atNonLoopEnd && vid.ended) {
+            if (!vid.paused) vid.pause();
+            return;
           }
-        }
+
+          if (vid.seeking) return;
+
+          const drift = computeCircularDrift(targetSec, vid.currentTime, cycleDur, isLoopActive);
+          if (vid.paused) {
+            if (Math.abs(drift) > 0.35) {
+              coalescedSeekVideo(vid, targetSec);
+            }
+            vid.play().catch(() => {});
+            return;
+          }
+
+          if (Math.abs(drift) > 0.95) {
+            try { vid.playbackRate = 1; } catch { /* ignore */ }
+            coalescedSeekVideo(vid, targetSec);
+          } else if (Math.abs(drift) > 0.15) {
+            try {
+              vid.playbackRate = Math.min(1.08, Math.max(0.92, 1 + drift * 0.4));
+            } catch { /* ignore */ }
+          } else if (Math.abs(vid.playbackRate - 1) > 0.01) {
+            try { vid.playbackRate = 1; } catch { /* ignore */ }
+          }
+        };
+
+        syncTrackVideo(sv, state.screen.kind, state.screen.segments);
+        syncTrackVideo(fv, state.facecam.kind, state.facecam.segments);
 
         const bv = mediaPoolRef.current.bgVideo;
         if (bv && state.background.kind === 'video') {
@@ -454,13 +585,16 @@ export default function App() {
             segmenter,
             {
               showSelectionOverlay: fullscreenOpenRef.current ? false : showGuidesRef.current,
+              selectedLayer: fullscreenOpenRef.current ? undefined : selectedCanvasLayerRef.current,
               isDraggingFace: fullscreenOpenRef.current ? false : isDraggingRef.current,
+              isPlaying: isPlayingRef.current,
             },
           );
           if (canvasRef.current) {
             canvasRef.current.dataset.screenX = String(Math.round(compositor.lastScreenLayout.x));
             canvasRef.current.dataset.screenY = String(Math.round(compositor.lastScreenLayout.y));
             canvasRef.current.dataset.screenW = String(Math.round(compositor.lastScreenLayout.width));
+            canvasRef.current.dataset.screenH = String(Math.round(compositor.lastScreenLayout.height));
           }
         }
       }
@@ -470,7 +604,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [isExporting]);
 
   const syncVideoPlayState = useCallback((playing: boolean, seekTime?: number) => {
     const state = projectRef.current;
@@ -479,23 +613,42 @@ export default function App() {
     const fv = mediaPoolRef.current.facecamVideo;
     const bv = mediaPoolRef.current.bgVideo;
 
-    if (sv) {
-      const scrSrc = getSourceTimeForTimeline(state.screen.segments, timelineT);
-      if (typeof seekTime === 'number' && scrSrc !== null && Number.isFinite(sv.duration) && sv.duration > 0) {
-        sv.currentTime = Math.min(sv.duration - 0.05, Math.max(0, scrSrc));
-      }
-      if (playing && scrSrc !== null) sv.play().catch(() => {});
-      else sv.pause();
-    }
+    const syncSingle = (
+      vid: HTMLVideoElement | null,
+      segments: EditorProjectState['screen']['segments'],
+    ) => {
+      if (!vid) return;
+      try { vid.playbackRate = 1; } catch { /* ignore */ }
+      const rawSrc = getSourceTimeForTimeline(segments, timelineT);
+      const mediaDur = Number.isFinite(vid.duration) && vid.duration > 0.1 ? vid.duration : 0;
+      const shouldLoop = mediaDur > 0 && doesTrackExceedSource(segments, mediaDur);
+      if (vid.loop !== shouldLoop) vid.loop = shouldLoop;
 
-    if (fv) {
-      const fcSrc = getSourceTimeForTimeline(state.facecam.segments, timelineT);
-      if (typeof seekTime === 'number' && fcSrc !== null && Number.isFinite(fv.duration) && fv.duration > 0) {
-        fv.currentTime = Math.min(fv.duration - 0.05, Math.max(0, fcSrc));
+      if (rawSrc === null) {
+        vid.pause();
+        return;
       }
-      if (playing && fcSrc !== null) fv.play().catch(() => {});
-      else fv.pause();
-    }
+
+      const { targetSec, looped, cycleDur } = resolveLoopedSourceTime(rawSrc, mediaDur);
+      const isLoopActive = shouldLoop || looped;
+      const drift = computeCircularDrift(targetSec, vid.currentTime, cycleDur, isLoopActive);
+
+      if (typeof seekTime === 'number' || (playing && Math.abs(drift) > 0.35)) {
+        if (Math.abs(drift) > 0.12) {
+          coalescedSeekVideo(vid, targetSec);
+        }
+      }
+
+      const atNonLoopEnd = !isLoopActive && mediaDur > 0 && targetSec >= mediaDur - 0.08 && vid.ended;
+      if (playing && !atNonLoopEnd) {
+        vid.play().catch(() => {});
+      } else {
+        vid.pause();
+      }
+    };
+
+    syncSingle(sv, state.screen.segments);
+    syncSingle(fv, state.facecam.segments);
 
     if (bv) {
       const bgSrc = getSourceTimeForTimeline(state.background.segments, timelineT);
@@ -507,7 +660,7 @@ export default function App() {
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((prev) => {
       const next = !prev;
-      syncVideoPlayState(next, currentTimeRef.current);
+      syncVideoPlayState(next);
       return next;
     });
   }, [syncVideoPlayState]);
@@ -913,30 +1066,70 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleDeleteSelectedSegment, handleRedo, handleTogglePlay, handleUndo, selectedTarget]);
 
-  const activeFacecamTransform = isDraggingFace
-    ? project.facecam.transform
-    : interpolateFacecamTransform(project.facecam.keyframes, project.facecam.transform, currentTime);
+  const activeFacecamTransform = interpolateFacecamTransform(
+    project.facecam.keyframes,
+    project.facecam.transform,
+    currentTime,
+  );
 
   const hasActiveFacecam =
     project.facecam.kind !== 'none' && Boolean(findSegmentAtTime(project.facecam.segments, currentTime));
+  const hasActiveScreen =
+    project.screen.kind !== 'none' && Boolean(findSegmentAtTime(project.screen.segments, currentTime));
 
+  const activeShiftSection = findActiveShiftSection(project.facecam.keyframes, currentTime);
+  const shiftSections = getShiftSections(project.facecam.keyframes);
   const nearestKeyframeAtPlayhead = project.facecam.keyframes.find(
     (kf) => Math.abs(kf.time - currentTime) < 0.25,
   );
 
+  const handleScreenManualAdjust = useCallback(
+    (
+      next: {
+        manualScale: number;
+        manualWidthScale?: number;
+        manualOffsetX: number;
+        manualOffsetY: number;
+      },
+      commitHistory = false,
+    ) => {
+      const clamped = clampScreenManualAdjust(next);
+      const applyScreen = (prev: EditorProjectState): EditorProjectState => ({
+        ...prev,
+        screen: {
+          ...prev.screen,
+          manualScale: clamped.manualScale,
+          manualWidthScale: clamped.manualWidthScale,
+          manualOffsetX: clamped.manualOffsetX,
+          manualOffsetY: clamped.manualOffsetY,
+        },
+      });
+      if (commitHistory) {
+        if (dragPreSnapshotRef.current) {
+          applyProjectEdit(applyScreen, 'drag-commit');
+        } else {
+          applyProjectEdit(applyScreen, 'coalesce');
+        }
+      } else {
+        applyProjectEdit(applyScreen, 'drag-live');
+      }
+    },
+    [applyProjectEdit],
+  );
+
   const handleFacecamTransformChange = useCallback(
     (next: FacecamTransform, commitHistory = false) => {
+      const t = currentTimeRef.current;
       const applyTransform = (prev: EditorProjectState): EditorProjectState => {
-        const hasKeyframedMotion = prev.facecam.keyframes.length > 1;
-        const t = currentTimeRef.current;
-        const nearExisting = prev.facecam.keyframes.some((kf) => Math.abs(kf.time - t) < 0.25);
-
-        let nextKeyframes = prev.facecam.keyframes;
-        if (commitHistory) {
-          if (hasKeyframedMotion || nearExisting || prev.facecam.keyframes.length === 1) {
-            const targetTime = prev.facecam.keyframes.length === 1 && t < 0.25 ? 0 : t;
-            nextKeyframes = upsertKeyframe(prev.facecam.keyframes, targetTime, next, 0.25);
-          }
+        const activeShift = findActiveShiftSection(prev.facecam.keyframes, t);
+        if (activeShift) {
+          return {
+            ...prev,
+            facecam: {
+              ...prev.facecam,
+              keyframes: updateShiftKeyframeById(prev.facecam.keyframes, activeShift.shiftKf.id, next),
+            },
+          };
         }
 
         return {
@@ -944,7 +1137,7 @@ export default function App() {
           facecam: {
             ...prev.facecam,
             transform: next,
-            keyframes: nextKeyframes,
+            keyframes: updateMainTransformInKeyframes(prev.facecam.keyframes, next),
           },
         };
       };
@@ -964,43 +1157,59 @@ export default function App() {
 
   const handleToggleKeyframe = useCallback(() => {
     const t = Math.round(currentTimeRef.current * 10) / 10;
+    let jumpToShiftStart: number | null = null;
     applyProjectEdit((prev) => {
-      const existing = prev.facecam.keyframes.find((kf) => Math.abs(kf.time - t) < 0.25);
-      if (existing && prev.facecam.keyframes.length > 1) {
+      const existingShift = prev.facecam.keyframes.find(
+        (kf) => !kf.returnsToMain && kf.time > 0.05 && Math.abs(kf.time - t) < 0.25,
+      );
+      if (existingShift) {
         return {
           ...prev,
           facecam: {
             ...prev.facecam,
-            keyframes: removeKeyframe(prev.facecam.keyframes, existing.id),
+            keyframes: deleteShiftSection(prev.facecam.keyframes, existingShift.id),
           },
         };
       }
-      const currentEval = interpolateFacecamTransform(
+      const created = createAutoReturnShiftSection(
         prev.facecam.keyframes,
-        prev.facecam.transform,
         t,
+        prev.duration,
+        prev.facecam.transform,
+        3.0,
       );
+      if (Math.abs(created.shiftStart - currentTimeRef.current) > 0.01) {
+        jumpToShiftStart = created.shiftStart;
+      }
       return {
         ...prev,
         facecam: {
           ...prev.facecam,
-          transform: currentEval,
-          keyframes: upsertKeyframe(prev.facecam.keyframes, t, currentEval, 0.25),
+          keyframes: created.keyframes,
         },
       };
     }, 'instant');
-  }, [applyProjectEdit]);
+
+    if (jumpToShiftStart !== null) {
+      handleSeek(jumpToShiftStart);
+    }
+  }, [applyProjectEdit, handleSeek]);
 
   const handleDeleteKeyframeAtPlayhead = useCallback(() => {
     const t = currentTimeRef.current;
     applyProjectEdit((prev) => {
       const existing = prev.facecam.keyframes.find((kf) => Math.abs(kf.time - t) < 0.25);
-      if (!existing || prev.facecam.keyframes.length <= 1) return prev;
+      const activeShift = findActiveShiftSection(prev.facecam.keyframes, t);
+      const targetId =
+        existing && !(existing.returnsToMain && existing.time <= 0.05)
+          ? existing.id
+          : activeShift?.shiftKf.id;
+      if (!targetId) return prev;
       return {
         ...prev,
         facecam: {
           ...prev.facecam,
-          keyframes: removeKeyframe(prev.facecam.keyframes, existing.id),
+          keyframes: deleteShiftSection(prev.facecam.keyframes, targetId),
         },
       };
     }, 'instant');
@@ -1008,36 +1217,46 @@ export default function App() {
 
   const handleAddOrUpdateKeyframeHere = useCallback(() => {
     const t = Math.round(currentTimeRef.current * 10) / 10;
+    let jumpToShiftStart: number | null = null;
     applyProjectEdit((prev) => {
-      const currentEval = interpolateFacecamTransform(
+      const created = createAutoReturnShiftSection(
         prev.facecam.keyframes,
-        prev.facecam.transform,
         t,
+        prev.duration,
+        prev.facecam.transform,
+        3.0,
       );
+      if (Math.abs(created.shiftStart - currentTimeRef.current) > 0.01) {
+        jumpToShiftStart = created.shiftStart;
+      }
       return {
         ...prev,
         facecam: {
           ...prev.facecam,
-          transform: currentEval,
-          keyframes: upsertKeyframe(prev.facecam.keyframes, t, currentEval, 0.25),
+          keyframes: created.keyframes,
         },
       };
     }, 'instant');
-  }, [applyProjectEdit]);
+
+    if (jumpToShiftStart !== null) {
+      handleSeek(jumpToShiftStart);
+    }
+  }, [applyProjectEdit, handleSeek]);
 
   const handleReturnToStartKeyframe = useCallback(() => {
     const t = Math.round(currentTimeRef.current * 10) / 10;
-    applyProjectEdit((prev) => {
-      const startTransform = prev.facecam.keyframes[0]?.transform ?? prev.facecam.transform;
-      return {
-        ...prev,
-        facecam: {
-          ...prev.facecam,
-          transform: startTransform,
-          keyframes: upsertKeyframe(prev.facecam.keyframes, t, startTransform, 0.25),
-        },
-      };
-    }, 'instant');
+    applyProjectEdit((prev) => ({
+      ...prev,
+      facecam: {
+        ...prev.facecam,
+        keyframes: setShiftReturnTimeAtPlayhead(
+          prev.facecam.keyframes,
+          t,
+          prev.facecam.transform,
+          prev.duration,
+        ),
+      },
+    }), 'instant');
   }, [applyProjectEdit]);
 
   const handleDeleteKeyframe = useCallback(
@@ -1046,7 +1265,7 @@ export default function App() {
         ...prev,
         facecam: {
           ...prev.facecam,
-          keyframes: removeKeyframe(prev.facecam.keyframes, id),
+          keyframes: deleteShiftSection(prev.facecam.keyframes, id),
         },
       }), 'instant');
     },
@@ -1061,42 +1280,60 @@ export default function App() {
         const canvasAspect = getAspectRatioValue(mode);
         const faceAspect = prev.facecam.aspect || 16 / 9;
         const adaptTransform = (tf: FacecamTransform): FacecamTransform => {
-          const scaled =
-            mode === '9:16'
-              ? {
-                  x: clamp(tf.x, 0.3, 0.7),
-                  y: tf.y,
-                  scale: Math.min(tf.scale, 0.36),
-                }
-              : tf;
-          return clampFacecamTransform(scaled, canvasAspect, faceAspect);
+          if (mode === '9:16') {
+            const nextScale = clamp(tf.scale, 0.34, 0.44);
+            const isTop = tf.y < 0.42;
+            const anchoredY = isTop
+              ? clamp(nextScale * 0.48, 0.16, 0.26)
+              : clamp(1 - nextScale * 0.48, 0.74, 0.85);
+            return clampFacecamTransform(
+              {
+                x: 0.5,
+                y: anchoredY,
+                scale: nextScale,
+              },
+              canvasAspect,
+              faceAspect,
+            );
+          }
+          if (prev.aspectMode === '9:16' && mode === '16:9') {
+            const nextScale = clamp(tf.scale, 0.36, 0.52);
+            return clampFacecamTransform(
+              snapFacecamPreset(tf.y < 0.42 ? 'top-left' : 'bottom-left', nextScale, '16:9'),
+              canvasAspect,
+              faceAspect,
+            );
+          }
+          return clampFacecamTransform(tf, canvasAspect, faceAspect);
         };
 
-        const nextTransform = adaptTransform(prev.facecam.transform);
-        const nextKeyframes =
-          prev.facecam.keyframes.length <= 1
-            ? [
-                {
-                  id: 'kf_0',
-                  time: 0,
-                  transform: snapFacecamPreset(
-                    'bottom-left',
-                    mode === '9:16' ? 0.36 : mode === '1:1' ? 0.38 : 0.44,
-                    mode,
-                  ),
-                },
-              ]
-            : prev.facecam.keyframes.map((kf) => ({
+        const nextMainTransform = adaptTransform(prev.facecam.transform);
+        const nextKeyframes = prev.facecam.keyframes.map((kf, idx) =>
+          kf.returnsToMain || (idx === 0 && kf.time <= 0.05)
+            ? {
+                ...kf,
+                returnsToMain: true,
+                transform: nextMainTransform,
+              }
+            : {
                 ...kf,
                 transform: adaptTransform(kf.transform),
-              }));
+              },
+        );
 
         return {
           ...prev,
           aspectMode: mode,
+          screen: {
+            ...prev.screen,
+            manualScale: 1,
+            manualWidthScale: 1,
+            manualOffsetX: 0,
+            manualOffsetY: 0,
+          },
           facecam: {
             ...prev.facecam,
-            transform: prev.facecam.keyframes.length <= 1 ? nextKeyframes[0].transform : nextTransform,
+            transform: nextMainTransform,
             keyframes: nextKeyframes,
           },
         };
@@ -1109,10 +1346,12 @@ export default function App() {
     (file: File) => {
       const url = URL.createObjectURL(file);
       const gen = ++screenUploadGenRef.current;
+      setScreenUploading(true);
 
       if (file.type.startsWith('image/')) {
         const img = new Image();
         img.onload = () => {
+          setScreenUploading(false);
           if (screenUploadGenRef.current !== gen) return;
           mediaPoolRef.current.screenImage = img;
           mediaPoolRef.current.screenVideo = null;
@@ -1128,6 +1367,7 @@ export default function App() {
             },
           }), 'instant');
         };
+        img.onerror = () => setScreenUploading(false);
         img.src = url;
         return;
       }
@@ -1138,9 +1378,22 @@ export default function App() {
       vid.preload = 'metadata';
       vid.muted = projectRef.current.screen.muted;
       vid.volume = projectRef.current.screen.volume;
-      vid.onloadedmetadata = () => {
-        vid.onloadedmetadata = null;
-        if (screenUploadGenRef.current !== gen) return;
+      vid.style.width = '2px';
+      vid.style.height = '2px';
+      mediaHostRef.current?.appendChild(vid);
+
+      const commitLoadedScreen = () => {
+        setScreenUploading(false);
+        if (screenUploadGenRef.current !== gen) {
+          vid.pause();
+          vid.remove();
+          return;
+        }
+        const oldSv = mediaPoolRef.current.screenVideo;
+        if (oldSv && oldSv !== vid) {
+          oldSv.pause();
+          oldSv.remove();
+        }
         vid.preload = 'auto';
         mediaPoolRef.current.screenVideo = vid;
         mediaPoolRef.current.screenImage = null;
@@ -1154,7 +1407,8 @@ export default function App() {
         const controller = new AbortController();
         screenFilmstripAbortRef.current = controller;
         setScreenThumbs([]);
-        extractVideoFilmstrip(url, dur, 6, controller.signal, (partial) => {
+        const thumbCount = Math.max(8, Math.min(16, Math.round(dur / 4)));
+        extractVideoFilmstrip(url, dur, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && screenUploadGenRef.current === gen && partial.length > 0) {
             setScreenThumbs(partial);
           }
@@ -1187,6 +1441,34 @@ export default function App() {
           };
         }, 'instant');
       };
+
+      vid.onloadedmetadata = () => {
+        vid.onloadedmetadata = null;
+        if (!Number.isFinite(vid.duration) || vid.duration <= 0) {
+          // Probe duration quickly for un-indexed WebM screen recordings without stalling
+          const onDurFix = () => {
+            vid.removeEventListener('durationchange', onDurFix);
+            vid.currentTime = 0;
+            commitLoadedScreen();
+          };
+          vid.addEventListener('durationchange', onDurFix);
+          try {
+            vid.currentTime = 1e6;
+          } catch {
+            vid.removeEventListener('durationchange', onDurFix);
+            commitLoadedScreen();
+          }
+          setTimeout(() => {
+            vid.removeEventListener('durationchange', onDurFix);
+            if (screenUploadGenRef.current === gen && mediaPoolRef.current.screenVideo !== vid) {
+              commitLoadedScreen();
+            }
+          }, 260);
+          return;
+        }
+        commitLoadedScreen();
+      };
+      vid.onerror = () => setScreenUploading(false);
       vid.load();
     },
     [applyProjectEdit],
@@ -1196,6 +1478,7 @@ export default function App() {
     (file: File) => {
       const url = URL.createObjectURL(file);
       const gen = ++facecamUploadGenRef.current;
+      setFaceUploading(true);
 
       const vid = document.createElement('video');
       vid.src = url;
@@ -1203,9 +1486,22 @@ export default function App() {
       vid.preload = 'metadata';
       vid.muted = projectRef.current.facecam.muted;
       vid.volume = projectRef.current.facecam.volume;
-      vid.onloadedmetadata = () => {
-        vid.onloadedmetadata = null;
-        if (facecamUploadGenRef.current !== gen) return;
+      vid.style.width = '2px';
+      vid.style.height = '2px';
+      mediaHostRef.current?.appendChild(vid);
+
+      const commitLoadedFace = () => {
+        setFaceUploading(false);
+        if (facecamUploadGenRef.current !== gen) {
+          vid.pause();
+          vid.remove();
+          return;
+        }
+        const oldFv = mediaPoolRef.current.facecamVideo;
+        if (oldFv && oldFv !== vid) {
+          oldFv.pause();
+          oldFv.remove();
+        }
         vid.preload = 'auto';
         segmenterRef.current?.resetTemporalHistory();
         mediaPoolRef.current.facecamVideo = vid;
@@ -1219,7 +1515,8 @@ export default function App() {
         const controller = new AbortController();
         facecamFilmstripAbortRef.current = controller;
         setFacecamThumbs([]);
-        extractVideoFilmstrip(url, dur, 6, controller.signal, (partial) => {
+        const thumbCount = Math.max(8, Math.min(16, Math.round(dur / 4)));
+        extractVideoFilmstrip(url, dur, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && facecamUploadGenRef.current === gen && partial.length > 0) {
             setFacecamThumbs(partial);
           }
@@ -1252,6 +1549,33 @@ export default function App() {
           };
         }, 'instant');
       };
+
+      vid.onloadedmetadata = () => {
+        vid.onloadedmetadata = null;
+        if (!Number.isFinite(vid.duration) || vid.duration <= 0) {
+          const onDurFix = () => {
+            vid.removeEventListener('durationchange', onDurFix);
+            vid.currentTime = 0;
+            commitLoadedFace();
+          };
+          vid.addEventListener('durationchange', onDurFix);
+          try {
+            vid.currentTime = 1e6;
+          } catch {
+            vid.removeEventListener('durationchange', onDurFix);
+            commitLoadedFace();
+          }
+          setTimeout(() => {
+            vid.removeEventListener('durationchange', onDurFix);
+            if (facecamUploadGenRef.current === gen && mediaPoolRef.current.facecamVideo !== vid) {
+              commitLoadedFace();
+            }
+          }, 260);
+          return;
+        }
+        commitLoadedFace();
+      };
+      vid.onerror = () => setFaceUploading(false);
       vid.load();
     },
     [applyProjectEdit],
@@ -1405,19 +1729,23 @@ export default function App() {
   }, [applyBackgroundImageFile]);
 
   const handleOpenFullscreen = useCallback(() => {
+    compositorRef.current?.snapLayoutImmediate();
     setFullscreenOpen(true);
     setIsPlaying(true);
-    syncVideoPlayState(true, currentTimeRef.current);
+    syncVideoPlayState(true);
   }, [syncVideoPlayState]);
 
   const handleCloseFullscreen = useCallback(() => {
+    compositorRef.current?.snapLayoutImmediate();
     setFullscreenOpen(false);
     setIsPlaying(false);
-    syncVideoPlayState(false, currentTimeRef.current);
+    syncVideoPlayState(false);
   }, [syncVideoPlayState]);
 
   const handleStartExport = useCallback(async () => {
     if (!segmenterRef.current) return;
+    screenFilmstripAbortRef.current?.abort();
+    facecamFilmstripAbortRef.current?.abort();
     setIsPlaying(false);
     syncVideoPlayState(false, 0);
     setExportError(null);
@@ -1427,10 +1755,13 @@ export default function App() {
     }
     setExportResult(null);
     setExportProgress(0);
+    isExportingRef.current = true;
     setIsExporting(true);
 
     const controller = new AbortController();
     exportAbortRef.current = controller;
+    let lastProgMs = 0;
+    let lastProgRatio = 0;
 
     try {
       const dims = getCanvasDimensions(projectRef.current.aspectMode, exportResolution);
@@ -1442,7 +1773,19 @@ export default function App() {
           width: dims.width,
           height: dims.height,
           fps: projectRef.current.exportFps,
-          onProgress: setExportProgress,
+          onProgress: (ratio) => {
+            const now = performance.now();
+            if (
+              ratio >= 0.99 ||
+              ratio <= 0.03 ||
+              ratio - lastProgRatio >= 0.04 ||
+              now - lastProgMs >= 120
+            ) {
+              lastProgMs = now;
+              lastProgRatio = ratio;
+              setExportProgress(ratio);
+            }
+          },
           signal: controller.signal,
         },
       );
@@ -1453,6 +1796,7 @@ export default function App() {
         setExportError(err instanceof Error ? err.message : 'Export failed');
       }
     } finally {
+      isExportingRef.current = false;
       setIsExporting(false);
       exportAbortRef.current = null;
     }
@@ -1466,6 +1810,94 @@ export default function App() {
     setIsExporting(false);
   }, []);
 
+  const handleTrimSegment = useCallback(
+    (
+      track: 'facecam' | 'screen' | 'background',
+      segmentId: string,
+      edge: 'start' | 'end',
+      newTimeSec: number,
+      commitHistory: boolean,
+    ) => {
+      applyProjectEdit(
+        (prev) => {
+          if (track === 'background') {
+            return finalizeTimelineBounds({
+              ...prev,
+              background: {
+                ...prev.background,
+                segments: trimSegmentEdge(prev.background.segments, segmentId, edge, newTimeSec, prev.duration),
+              },
+            });
+          }
+          if (track === 'screen') {
+            return finalizeTimelineBounds({
+              ...prev,
+              screen: {
+                ...prev.screen,
+                segments: trimSegmentEdge(prev.screen.segments, segmentId, edge, newTimeSec, prev.duration),
+              },
+            });
+          }
+          return finalizeTimelineBounds({
+            ...prev,
+            facecam: {
+              ...prev.facecam,
+              segments: trimSegmentEdge(prev.facecam.segments, segmentId, edge, newTimeSec, prev.duration),
+            },
+          });
+        },
+        commitHistory ? 'drag-commit' : 'drag-live',
+      );
+    },
+    [applyProjectEdit, finalizeTimelineBounds],
+  );
+
+  const handleMoveSegment = useCallback(
+    (
+      track: 'facecam' | 'screen' | 'background',
+      segmentId: string,
+      newStartSec: number,
+      commitHistory: boolean,
+    ) => {
+      applyProjectEdit(
+        (prev) => {
+          if (track === 'background') {
+            return finalizeTimelineBounds({
+              ...prev,
+              background: {
+                ...prev.background,
+                segments: moveSegmentInTrack(prev.background.segments, segmentId, newStartSec, prev.duration),
+              },
+            });
+          }
+          if (track === 'screen') {
+            return finalizeTimelineBounds({
+              ...prev,
+              screen: {
+                ...prev.screen,
+                segments: moveSegmentInTrack(prev.screen.segments, segmentId, newStartSec, prev.duration),
+              },
+            });
+          }
+          return finalizeTimelineBounds({
+            ...prev,
+            facecam: {
+              ...prev.facecam,
+              segments: moveSegmentInTrack(prev.facecam.segments, segmentId, newStartSec, prev.duration),
+            },
+          });
+        },
+        commitHistory ? 'drag-commit' : 'drag-live',
+      );
+    },
+    [applyProjectEdit, finalizeTimelineBounds],
+  );
+
+  const handleOpenAndStartExport = useCallback(() => {
+    setExportOpen(true);
+    handleStartExport();
+  }, [handleStartExport]);
+
   const screenMetrics = compositorRef.current?.lastScreenLayout ?? {
     x: 160,
     y: 45,
@@ -1476,13 +1908,18 @@ export default function App() {
   return (
     <div className="h-[100dvh] w-screen overflow-hidden bg-black text-white flex flex-col">
       {/* CapCut-style Pure Black Top Bar */}
-      <header className="h-12 shrink-0 px-2.5 sm:px-4 border-b border-white/[0.08] bg-black flex items-center justify-between gap-1.5">
-        <div className="flex items-center gap-2 shrink-0">
+      <header className="h-11 sm:h-12 shrink-0 px-2 sm:px-4 border-b border-white/[0.08] bg-black flex items-center justify-between gap-1">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setDockOpen((open) => !open)}
             aria-label={dockOpen ? 'Hide editor dock' : 'Show editor dock'}
             aria-pressed={!dockOpen}
+            title={
+              dockOpen
+                ? 'Hide the left settings panel for a larger video preview'
+                : 'Show the left settings panel (Media, Cutout, Layout, Audio)'
+            }
             className="hidden lg:inline-flex h-8 px-2.5 rounded-md bg-[#161616] hover:bg-[#222222] border border-white/[0.08] text-xs font-medium text-neutral-200 items-center gap-1.5 transition-colors whitespace-nowrap"
           >
             {dockOpen ? (
@@ -1501,6 +1938,8 @@ export default function App() {
           <span className="text-sm sm:text-base font-display font-bold tracking-tight text-white whitespace-nowrap shrink-0">
             CutStage
           </span>
+
+          <QuickGuideButton />
         </div>
 
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
@@ -1511,9 +1950,9 @@ export default function App() {
             className="flex items-center bg-[#141414] border border-white/[0.08] rounded-md p-0.5 shrink-0"
           >
             {[
-              { id: '16:9' as AspectMode, label: '16:9', title: 'Laptop 16:9 Wide', icon: <Monitor className="w-3 h-3 sm:w-3.5 sm:h-3.5" /> },
-              { id: '9:16' as AspectMode, label: '9:16', title: 'Phone 9:16', icon: <Smartphone className="w-3 h-3 sm:w-3.5 sm:h-3.5" /> },
-              { id: '1:1' as AspectMode, label: '1:1', title: 'Square 1:1', icon: <Square className="w-3 h-3 sm:w-3.5 sm:h-3.5" /> },
+              { id: '16:9' as AspectMode, label: '16:9', title: 'Laptop 16:9 Wide (YouTube & Desktop)', icon: <Monitor className="w-3 h-3 sm:w-3.5 sm:h-3.5" /> },
+              { id: '9:16' as AspectMode, label: '9:16', title: 'Phone 9:16 Vertical (Reels, TikTok & Shorts)', icon: <Smartphone className="w-3 h-3 sm:w-3.5 sm:h-3.5" /> },
+              { id: '1:1' as AspectMode, label: '1:1', title: 'Square 1:1 (Feeds & Posts)', icon: <Square className="w-3 h-3 sm:w-3.5 sm:h-3.5" /> },
             ].map((item) => {
               const active = project.aspectMode === item.id;
               return (
@@ -1523,6 +1962,7 @@ export default function App() {
                   onClick={() => handleChangeAspectMode(item.id)}
                   aria-label={item.title}
                   aria-pressed={active}
+                  title={item.title}
                   className={`h-7 px-1.5 sm:px-2 rounded text-[10px] sm:text-xs font-mono tabular-nums flex items-center gap-1 transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-[#262626] text-[#00E5D6] font-semibold'
@@ -1542,7 +1982,8 @@ export default function App() {
               setExportResolution((prev) => (prev === '1080p' ? '720p' : '1080p'))
             }
             aria-label="Toggle export resolution"
-            className="min-h-[32px] px-2 sm:px-2.5 py-1 rounded-md bg-[#181818] hover:bg-[#222222] border border-white/[0.08] text-[11px] sm:text-xs font-mono tabular-nums text-neutral-200 transition-colors whitespace-nowrap shrink-0"
+            title="Switch export video quality between Full HD (1080p) and fast HD (720p)"
+            className="min-h-[30px] sm:min-h-[32px] px-1.5 sm:px-2.5 py-1 rounded-md bg-[#181818] hover:bg-[#222222] border border-white/[0.08] text-[11px] sm:text-xs font-mono tabular-nums text-neutral-200 transition-colors whitespace-nowrap shrink-0"
           >
             {exportResolution}
           </button>
@@ -1559,37 +2000,43 @@ export default function App() {
               )
             }
             aria-label="Toggle export frame rate"
-            className="min-h-[32px] px-2 sm:px-2.5 py-1 rounded-md bg-[#181818] hover:bg-[#222222] border border-white/[0.08] text-[11px] sm:text-xs font-mono tabular-nums text-neutral-200 transition-colors whitespace-nowrap shrink-0"
+            title="Switch export smoothness between 30fps (standard) and 60fps (extra smooth)"
+            className="min-h-[30px] sm:min-h-[32px] px-1.5 sm:px-2.5 py-1 rounded-md bg-[#181818] hover:bg-[#222222] border border-white/[0.08] text-[11px] sm:text-xs font-mono tabular-nums text-neutral-200 transition-colors whitespace-nowrap shrink-0"
           >
             {project.exportFps}fps
           </button>
 
+          <PWAInstallButton />
+
           <button
             type="button"
-            onClick={() => {
-              setExportResult(null);
-              setExportError(null);
-              setExportProgress(0);
-              setExportOpen(true);
-            }}
-            className="min-h-[32px] px-2.5 sm:px-3.5 py-1 rounded-md bg-[#00E5D6] hover:bg-[#28F2E4] text-black text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+            onClick={handleOpenAndStartExport}
+            title="Render and download your finished MP4 video"
+            className="min-h-[30px] sm:min-h-[32px] px-2 sm:px-3.5 py-1 rounded-md bg-[#00E5D6] hover:bg-[#28F2E4] text-black text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
           >
             Export
           </button>
         </div>
       </header>
 
-      {/* Responsive CapCut Workspace: Desktop side-by-side (with optional No Dock collapse), Mobile stacked with bottom dock */}
+      {/* Responsive CapCut Workspace: Desktop side-by-side (with optional No Dock collapse), Mobile stacked with collapsible bottom tool sheet */}
       <main className="flex-1 min-h-0 flex flex-col-reverse lg:flex-row overflow-hidden">
-        <div className={dockOpen ? 'flex-1 lg:flex-none flex min-h-0 overflow-hidden' : 'flex-1 lg:hidden flex min-h-0 overflow-hidden'}>
+        <div className={dockOpen ? 'shrink-0 lg:h-full flex min-h-0 overflow-hidden' : 'shrink-0 lg:hidden flex min-h-0 overflow-hidden'}>
           <EditorDock
             activeTab={activeTab}
             onChangeTab={setActiveTab}
+            mobileSheetOpen={mobileSheetOpen}
+            onToggleMobileSheet={setMobileSheetOpen}
+            screenUploading={screenUploading}
+            faceUploading={faceUploading}
             state={project}
             currentTime={currentTime}
+            activeFacecamTransform={activeFacecamTransform}
+            activeShiftSection={activeShiftSection}
+            shiftSections={shiftSections}
             segmenterReady={segmenterReady}
             pasteNotice={pasteNotice}
-            hasKeyframeAtPlayhead={Boolean(nearestKeyframeAtPlayhead)}
+            hasKeyframeAtPlayhead={Boolean(nearestKeyframeAtPlayhead || activeShiftSection)}
             onUpdateState={(updater, coalesce) =>
               applyProjectEdit(updater, coalesce ? 'coalesce' : 'instant')
             }
@@ -1712,19 +2159,29 @@ export default function App() {
         </div>
 
         {/* Right/Top Stage: Preview + Transport + Timeline */}
-        <div className="shrink-0 lg:flex-1 lg:min-w-0 lg:min-h-0 flex flex-col bg-black overflow-hidden">
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-black overflow-hidden">
           <PreviewCanvas
             canvasRef={canvasRef}
             aspectMode={project.aspectMode}
             hasActiveFacecam={hasActiveFacecam}
+            hasActiveScreen={hasActiveScreen}
+            selectedCanvasLayer={selectedCanvasLayer}
             activeFacecamTransform={activeFacecamTransform}
             faceAspect={project.facecam.aspect}
+            screenManualAdjust={{
+              manualScale: project.screen.manualScale,
+              manualWidthScale: project.screen.manualWidthScale ?? 1,
+              manualOffsetX: project.screen.manualOffsetX,
+              manualOffsetY: project.screen.manualOffsetY,
+            }}
             showGuides={showGuides}
             isPlaying={isPlaying}
             currentTime={currentTime}
             duration={project.duration}
-            keyframeCount={project.facecam.keyframes.length}
-            hasKeyframeAtPlayhead={Boolean(nearestKeyframeAtPlayhead)}
+            keyframeCount={shiftSections.length}
+            hasKeyframeAtPlayhead={Boolean(
+              (nearestKeyframeAtPlayhead && !nearestKeyframeAtPlayhead.returnsToMain) || activeShiftSection,
+            )}
             canUndo={undoStack.length > 0}
             canRedo={redoStack.length > 0}
             screenLayoutMetrics={screenMetrics}
@@ -1735,7 +2192,9 @@ export default function App() {
             onUndo={handleUndo}
             onRedo={handleRedo}
             onToggleGuides={() => setShowGuides((g) => !g)}
+            onSelectCanvasLayer={setSelectedCanvasLayer}
             onChangeFacecamTransform={handleFacecamTransformChange}
+            onChangeScreenManualAdjust={handleScreenManualAdjust}
             onDraggingChange={setIsDraggingFace}
           />
 
@@ -1747,7 +2206,9 @@ export default function App() {
             keyframes={project.facecam.keyframes}
             selectedTarget={selectedTarget}
             syncTracks={syncTracks}
-            hasKeyframeAtPlayhead={Boolean(nearestKeyframeAtPlayhead)}
+            hasKeyframeAtPlayhead={Boolean(
+              (nearestKeyframeAtPlayhead && nearestKeyframeAtPlayhead.time > 0.05) || activeShiftSection,
+            )}
             onSelectTarget={setSelectedTarget}
             onToggleSyncTracks={() => setSyncTracks((v) => !v)}
             onSeek={handleSeek}
@@ -1769,6 +2230,8 @@ export default function App() {
                 screen: { ...prev.screen, muted: !prev.screen.muted },
               }), 'instant')
             }
+            onTrimSegment={handleTrimSegment}
+            onMoveSegment={handleMoveSegment}
           />
         </div>
       </main>
@@ -1783,12 +2246,7 @@ export default function App() {
         onTogglePlay={handleTogglePlay}
         onSeek={handleSeek}
         onClose={handleCloseFullscreen}
-        onOpenExport={() => {
-          setExportResult(null);
-          setExportError(null);
-          setExportProgress(0);
-          setExportOpen(true);
-        }}
+        onOpenExport={handleOpenAndStartExport}
       />
 
       <ExportModal
@@ -1807,6 +2265,14 @@ export default function App() {
         }
         onStartExport={handleStartExport}
         onCancelOrClose={handleCloseExport}
+      />
+
+      <OfflineIndicator />
+
+      <div
+        ref={mediaHostRef}
+        aria-hidden="true"
+        className="fixed left-0 top-0 w-0.5 h-0.5 opacity-0 pointer-events-none overflow-hidden -z-10"
       />
     </div>
   );

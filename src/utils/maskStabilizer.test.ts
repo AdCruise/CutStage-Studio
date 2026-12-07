@@ -124,3 +124,36 @@ test('outRgba wipes faint room shadow halo to 0 while keeping foreground opaque'
   assert.equal(centerAlpha, 255, 'Solid foreground center must stay 100% opaque');
   assert.equal(farShadowAlpha, 0, 'Faint outer shadow halo must be completely transparent');
 });
+
+test('edgeTrimPx trims outer background fringe cleanly without hollowing core', () => {
+  const w = 14;
+  const h = 14;
+  const ws = createStabilizerWorkspace(w, h);
+  const raw = new Float32Array(w * h);
+
+  for (let y = 3; y <= 10; y++) {
+    for (let x = 3; x <= 10; x++) {
+      raw[y * w + x] = 0.94;
+    }
+  }
+  // Single isolated room speck far away
+  raw[1 * w + 1] = 0.72;
+
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const out = stabilizeForegroundMask(
+    raw,
+    ws,
+    {
+      ...DEFAULT_MASK_OPTIONS,
+      featherPx: 0,
+      closingRadius: 0,
+      temporalStability: 0,
+      edgeTrimPx: 1,
+    },
+    rgba,
+  );
+
+  assert.equal(out[1 * w + 1], 0, 'Isolated detached speck should be suppressed');
+  assert.equal(rgba[(6 * w + 6) * 4 + 3], 255, 'Core speaker remains opaque');
+  assert.equal(rgba[(3 * w + 3) * 4 + 3], 0, 'Outer 1px edge fringe should be trimmed');
+});

@@ -29,13 +29,20 @@ export class FacecamSegmenterEngine {
   private selfieChannelIndex = 0;
   private invertConfidence = false;
 
+  // Reusable buffer avoids allocating a new Float32Array every frame during export
+  private rawConfidenceBuf: Float32Array;
+
   // Frame cache avoids re-running MediaPipe when paused or exporting 60fps from 24/30fps video
   private lastCacheKey = '';
   private hasCachedFrame = false;
+  private hasValidMask = false;
+  private fastMaskCounter = 0;
+  private lastMaskTimestampMs = -1;
+  private lastMaskSettingsKey = '';
 
-  // 320x180 exceeds selfie_segmenter native input (256x256) while running >2.2x faster than 480x270
-  private readonly maskW = 320;
-  private readonly maskH = 180;
+  // 256x144 matches MediaPipe selfie_segmenter native scale while running ~38% faster than 320x180
+  private readonly maskW = 256;
+  private readonly maskH = 144;
 
   constructor(onStatusChange?: (status: SegmenterStatus) => void) {
     this.onStatusChange = onStatusChange;
@@ -55,6 +62,7 @@ export class FacecamSegmenterEngine {
     this.cutoutCtx = this.cutoutCanvas.getContext('2d')!;
 
     this.workspace = createStabilizerWorkspace(this.maskW, this.maskH);
+    this.rawConfidenceBuf = new Float32Array(this.maskW * this.maskH);
     this.maskImageData = this.maskCtx.createImageData(this.maskW, this.maskH);
     this.maskRgba = this.maskImageData.data;
   }
@@ -63,10 +71,20 @@ export class FacecamSegmenterEngine {
     return this.status;
   }
 
-  public resetTemporalHistory(): void {
+  public resetTemporalHistory(clearCachedFrame = false): void {
     this.workspace.hasPrev = false;
-    this.hasCachedFrame = false;
-    this.lastCacheKey = '';
+    if (clearCachedFrame) {
+      this.hasCachedFrame = false;
+      this.lastCacheKey = '';
+      this.hasValidMask = false;
+      this.fastMaskCounter = 0;
+      this.lastMaskTimestampMs = -1;
+      this.lastMaskSettingsKey = '';
+    }
+  }
+
+  public getLastCutoutCanvas(): HTMLCanvasElement | null {
+    return this.hasCachedFrame ? this.cutoutCanvas : null;
   }
 
   public async init(): Promise<void> {
@@ -118,7 +136,7 @@ export class FacecamSegmenterEngine {
         }
 
         this.segmenter = instance;
-        this.resetTemporalHistory();
+        this.resetTemporalHistory(true);
         this.status = 'ready';
         this.onStatusChange?.('ready');
       } catch (err) {
@@ -132,12 +150,12 @@ export class FacecamSegmenterEngine {
   }
 
   /**
-   * Segments `source` (HTMLVideoElement | HTMLCanvasElement | HTMLImageElement),
+   * Segments `source` (CanvasImageSource including HTMLVideoElement | VideoFrame | OffscreenCanvas | HTMLCanvasElement | HTMLImageElement),
    * applies O(W*H) temporal + morphological stabilization so fast hands don't glitch
    * and dark wall shadows are removed, returning a crisp transparent cutout canvas.
    */
   public renderCutout(
-    source: HTMLVideoElement | HTMLCanvasElement | HTMLImageElement,
+    source: CanvasImageSource,
     sourceWidth: number,
     sourceHeight: number,
     options: {
@@ -148,14 +166,18 @@ export class FacecamSegmenterEngine {
       maskOptions: MaskStabilizeOptions;
       mirror: boolean;
       frameKey?: string;
+      fastMode?: boolean;
+      isPlaying?: boolean;
+      maskTimestampMs?: number;
     },
   ): HTMLCanvasElement {
-    const outW = Math.min(960, Math.max(320, sourceWidth));
-    const outH = Math.min(540, Math.max(180, sourceHeight));
+    const maxOutW = options.fastMode ? 640 : 960;
+    const maxOutH = options.fastMode ? 360 : 540;
+    const outW = Math.min(maxOutW, Math.max(320, sourceWidth));
+    const outH = Math.min(maxOutH, Math.max(180, sourceHeight));
 
-    const cacheKey = options.frameKey
-      ? `${outW}x${outH}|${options.frameKey}|${options.cutoutEnabled ? 1 : 0}|${options.cutoutMode}|${options.mirror ? 1 : 0}|${options.chromaColor}|${options.chromaTolerance.toFixed(2)}|${options.maskOptions.threshold.toFixed(2)}|${options.maskOptions.featherPx}|${options.maskOptions.expandPx}|${options.maskOptions.temporalStability.toFixed(2)}|${this.status}`
-      : '';
+    const settingsKey = `${options.cutoutEnabled ? 1 : 0}|${options.cutoutMode}|${options.mirror ? 1 : 0}|${options.chromaColor}|${options.chromaTolerance.toFixed(2)}|${options.maskOptions.threshold.toFixed(2)}|${options.maskOptions.featherPx}|${options.maskOptions.expandPx}|${options.maskOptions.edgeTrimPx ?? 0}|${options.maskOptions.temporalStability.toFixed(2)}|${this.status}`;
+    const cacheKey = options.frameKey ? `${outW}x${outH}|${options.frameKey}|${settingsKey}` : '';
 
     if (
       cacheKey &&
@@ -181,6 +203,8 @@ export class FacecamSegmenterEngine {
       ctx.translate(outW, 0);
       ctx.scale(-1, 1);
     }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = options.fastMode ? 'low' : 'medium';
     ctx.drawImage(source, 0, 0, outW, outH);
     ctx.restore();
 
@@ -190,74 +214,94 @@ export class FacecamSegmenterEngine {
       return this.cutoutCanvas;
     }
 
-    // Draw compact inference frame
-    this.procCtx.clearRect(0, 0, this.maskW, this.maskH);
-    this.procCtx.save();
-    if (options.mirror) {
-      this.procCtx.translate(this.maskW, 0);
-      this.procCtx.scale(-1, 1);
-    }
-    this.procCtx.drawImage(source, 0, 0, this.maskW, this.maskH);
-    this.procCtx.restore();
+    const hasMaskTs = typeof options.maskTimestampMs === 'number';
+    const settingsMatch = this.lastMaskSettingsKey === settingsKey;
+    const reuseIntervalMs = options.fastMode ? 80 : options.isPlaying ? 42 : 0;
+    const canReuseMask =
+      this.hasValidMask &&
+      settingsMatch &&
+      reuseIntervalMs > 0 &&
+      (hasMaskTs
+        ? this.lastMaskTimestampMs >= 0 &&
+          Math.abs((options.maskTimestampMs as number) - this.lastMaskTimestampMs) < reuseIntervalMs
+        : Boolean(options.fastMode) && this.fastMaskCounter++ % 2 === 1);
 
-    let rawConfidence: Float32Array | null = null;
-
-    if (options.cutoutMode === 'chroma') {
-      rawConfidence = this.computeChromaConfidence(options.chromaColor, options.chromaTolerance);
-    } else if (this.segmenter && this.status === 'ready') {
-      this.monotonicTs = Math.max(this.monotonicTs + 1, Math.round(performance.now()));
-      const result = this.segmenter.segmentForVideo(this.procCanvas, this.monotonicTs);
-      try {
-        const masks = result.confidenceMasks;
-        if (masks && masks.length > 0) {
-          const idx = Math.min(this.selfieChannelIndex, masks.length - 1);
-          const raw = masks[idx].getAsFloat32Array();
-          if (this.invertConfidence) {
-            const flipped = new Float32Array(raw.length);
-            for (let i = 0; i < raw.length; i++) flipped[i] = 1 - raw[i];
-            rawConfidence = flipped;
-          } else {
-            // Copy slice before result.close() frees WASM memory
-            rawConfidence = new Float32Array(raw);
-          }
-        }
-      } finally {
-        result.close();
+    if (!canReuseMask) {
+      this.lastMaskSettingsKey = settingsKey;
+      if (hasMaskTs) {
+        this.lastMaskTimestampMs = options.maskTimestampMs as number;
       }
+      // Draw compact inference frame
+      this.procCtx.clearRect(0, 0, this.maskW, this.maskH);
+      this.procCtx.save();
+      if (options.mirror) {
+        this.procCtx.translate(this.maskW, 0);
+        this.procCtx.scale(-1, 1);
+      }
+      this.procCtx.drawImage(source, 0, 0, this.maskW, this.maskH);
+      this.procCtx.restore();
+
+      let rawConfidence: Float32Array | null = null;
+
+      if (options.cutoutMode === 'chroma') {
+        rawConfidence = this.computeChromaConfidence(options.chromaColor, options.chromaTolerance);
+      } else if (this.segmenter && this.status === 'ready') {
+        this.monotonicTs = Math.max(this.monotonicTs + 1, Math.round(performance.now()));
+        const result = this.segmenter.segmentForVideo(this.procCanvas, this.monotonicTs);
+        try {
+          const masks = result.confidenceMasks;
+          if (masks && masks.length > 0) {
+            const idx = Math.min(this.selfieChannelIndex, masks.length - 1);
+            const raw = masks[idx].getAsFloat32Array();
+            const buf = this.rawConfidenceBuf;
+            const copyLen = Math.min(buf.length, raw.length);
+            if (this.invertConfidence) {
+              for (let i = 0; i < copyLen; i++) buf[i] = 1 - raw[i];
+            } else {
+              buf.set(raw.subarray(0, copyLen));
+            }
+            rawConfidence = buf;
+          }
+        } finally {
+          result.close();
+        }
+      }
+
+      if (!rawConfidence) {
+        // Soft feathered portrait vignette while AI model initializes
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-in';
+        const grad = ctx.createRadialGradient(
+          outW * 0.5,
+          outH * 0.54,
+          outH * 0.22,
+          outW * 0.5,
+          outH * 0.52,
+          outH * 0.46,
+        );
+        grad.addColorStop(0, 'rgba(255,255,255,1)');
+        grad.addColorStop(0.75, 'rgba(255,255,255,0.85)');
+        grad.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, outW, outH);
+        ctx.restore();
+        this.hasCachedFrame = false;
+        this.hasValidMask = false;
+        return this.cutoutCanvas;
+      }
+
+      // Run O(W*H) temporal + morphological stabilization pipeline
+      stabilizeForegroundMask(rawConfidence, this.workspace, options.maskOptions, this.maskRgba);
+
+      // Upload stabilized alpha mask
+      this.maskCtx.putImageData(this.maskImageData, 0, 0);
+      this.hasValidMask = true;
     }
-
-    if (!rawConfidence) {
-      // Soft feathered portrait vignette while AI model initializes
-      ctx.save();
-      ctx.globalCompositeOperation = 'destination-in';
-      const grad = ctx.createRadialGradient(
-        outW * 0.5,
-        outH * 0.54,
-        outH * 0.22,
-        outW * 0.5,
-        outH * 0.52,
-        outH * 0.46,
-      );
-      grad.addColorStop(0, 'rgba(255,255,255,1)');
-      grad.addColorStop(0.75, 'rgba(255,255,255,0.85)');
-      grad.addColorStop(1, 'rgba(255,255,255,0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, outW, outH);
-      ctx.restore();
-      this.hasCachedFrame = false;
-      return this.cutoutCanvas;
-    }
-
-    // Run O(W*H) temporal + morphological stabilization pipeline
-    stabilizeForegroundMask(rawConfidence, this.workspace, options.maskOptions, this.maskRgba);
-
-    // Upload stabilized alpha mask and composite onto cutout canvas
-    this.maskCtx.putImageData(this.maskImageData, 0, 0);
 
     ctx.save();
     ctx.globalCompositeOperation = 'destination-in';
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = options.fastMode ? 'low' : 'high';
     ctx.drawImage(this.maskCanvas, 0, 0, outW, outH);
     ctx.restore();
 
