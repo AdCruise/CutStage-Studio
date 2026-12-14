@@ -205,7 +205,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   src={result.url}
                   controls
                   playsInline
-                  preload="auto"
+                  preload="metadata"
                   className="w-full max-h-[210px] object-contain block"
                 />
               </div>

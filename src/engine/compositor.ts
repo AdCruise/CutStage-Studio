@@ -18,15 +18,28 @@ export interface MediaElementsPool {
   bgImage: HTMLImageElement | null;
 }
 
+export type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
+export type AnyCanvas2DContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+function createScratchCanvas(w: number, h: number): AnyCanvas {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    return new OffscreenCanvas(w, h);
+  }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+}
+
 export class StudioCompositor {
-  private bgCacheCanvas: HTMLCanvasElement;
-  private bgCacheCtx: CanvasRenderingContext2D;
+  private bgCacheCanvas: AnyCanvas;
+  private bgCacheCtx: AnyCanvas2DContext;
   private bgCacheKey = '';
-  private screenShadowCanvas: HTMLCanvasElement;
-  private screenShadowCtx: CanvasRenderingContext2D;
+  private screenShadowCanvas: AnyCanvas;
+  private screenShadowCtx: AnyCanvas2DContext;
   private screenShadowKey = '';
-  private lastScreenFrameCanvas: HTMLCanvasElement;
-  private lastScreenFrameCtx: CanvasRenderingContext2D;
+  private lastScreenFrameCanvas: AnyCanvas;
+  private lastScreenFrameCtx: AnyCanvas2DContext;
   private lastScreenFrameUrl = '';
   private hasLastScreenFrame = false;
   private lastFaceMediaUrl = '';
@@ -49,19 +62,13 @@ export class StudioCompositor {
   };
 
   constructor() {
-    this.bgCacheCanvas = document.createElement('canvas');
-    this.bgCacheCanvas.width = 640;
-    this.bgCacheCanvas.height = 360;
+    this.bgCacheCanvas = createScratchCanvas(640, 360);
     this.bgCacheCtx = this.bgCacheCanvas.getContext('2d')!;
 
-    this.screenShadowCanvas = document.createElement('canvas');
-    this.screenShadowCanvas.width = 640;
-    this.screenShadowCanvas.height = 360;
+    this.screenShadowCanvas = createScratchCanvas(640, 360);
     this.screenShadowCtx = this.screenShadowCanvas.getContext('2d')!;
 
-    this.lastScreenFrameCanvas = document.createElement('canvas');
-    this.lastScreenFrameCanvas.width = 960;
-    this.lastScreenFrameCanvas.height = 540;
+    this.lastScreenFrameCanvas = createScratchCanvas(960, 540);
     this.lastScreenFrameCtx = this.lastScreenFrameCanvas.getContext('2d')!;
   }
 
@@ -70,7 +77,7 @@ export class StudioCompositor {
   }
 
   public renderFrame(
-    ctx: CanvasRenderingContext2D,
+    ctx: AnyCanvas2DContext,
     canvasW: number,
     canvasH: number,
     state: EditorProjectState,
@@ -85,6 +92,7 @@ export class StudioCompositor {
       immediateLayout?: boolean;
       fastExport?: boolean;
       exportTimestampMs?: number;
+      faceSourceTimestampMs?: number;
       screenFrameOverride?: CanvasImageSource | null;
       screenOverrideW?: number;
       screenOverrideH?: number;
@@ -114,7 +122,7 @@ export class StudioCompositor {
       state.facecam.kind !== 'none' ? findSegmentAtTime(state.facecam.segments, evalTime) : null;
     const hasActiveFacecam = Boolean(activeFaceSeg);
 
-    // 1. LAYER 1: BACKGROUND (cached for static/blurred backgrounds, #000000 when deleted)
+    // 1. LAYER 1: BACKGROUND (solid/gradient painted directly so it never blanks on context reset, #000000 when deleted)
     if (activeBgSeg) {
       this.drawBackground(ctx, canvasW, canvasH, state, media, options?.bgFrameOverride, options?.bgOverrideW, options?.bgOverrideH);
     } else {
@@ -193,12 +201,14 @@ export class StudioCompositor {
       };
 
       if (state.facecam.kind === 'video' && (options?.faceFrameOverride || media.facecamVideo)) {
-        let cutoutToDraw: HTMLCanvasElement | null = null;
+        let cutoutToDraw: CanvasImageSource | null = null;
+        const largeCutout = activeFaceTransform.scale > 0.55;
         if (options?.faceFrameOverride) {
           const faceSrcW = options.faceOverrideW || 960;
           const faceSrcH = options.faceOverrideH || 540;
-          const exportTs = options.exportTimestampMs ?? Math.round(timeSec * 1000);
-          const frameKey = `exp:${state.facecam.mediaUrl || ''}:${exportTs}`;
+          const faceSourceTs =
+            options.faceSourceTimestampMs ?? options.exportTimestampMs ?? Math.round(timeSec * 1000);
+          const frameKey = `exp:${state.facecam.mediaUrl || ''}:${faceSourceTs}`;
 
           cutoutToDraw = segmenter.renderCutout(options.faceFrameOverride, faceSrcW, faceSrcH, {
             cutoutEnabled: state.facecam.cutoutEnabled,
@@ -209,7 +219,9 @@ export class StudioCompositor {
             mirror: state.facecam.mirror,
             frameKey,
             fastMode: Boolean(options?.fastExport),
-            maskTimestampMs: exportTs,
+            maskTimestampMs: faceSourceTs,
+            maxOutWidth: largeCutout ? 960 : 640,
+            maxOutHeight: largeCutout ? 540 : 360,
           });
         } else if (media.facecamVideo && media.facecamVideo.readyState >= 2) {
           const faceSource = media.facecamVideo;
@@ -228,7 +240,7 @@ export class StudioCompositor {
             frameKey,
             fastMode: Boolean(options?.fastExport),
             isPlaying: Boolean(options?.isPlaying),
-            maskTimestampMs: options?.fastExport ? options.exportTimestampMs : videoTsMs,
+            maskTimestampMs: videoTsMs,
           });
         } else {
           // Video is temporarily seeking — draw last decoded cutout instead of flashing invisible!
@@ -261,7 +273,7 @@ export class StudioCompositor {
   }
 
   private drawBackground(
-    ctx: CanvasRenderingContext2D,
+    ctx: AnyCanvas2DContext,
     canvasW: number,
     canvasH: number,
     state: EditorProjectState,
@@ -281,6 +293,13 @@ export class StudioCompositor {
         media.bgImage &&
         media.bgImage.complete &&
         media.bgImage.naturalWidth > 0;
+
+      // Paint solid/gradient presets directly on ctx (0.02ms, immune to offscreen canvas resets)
+      if (!imgReady && bg.blur <= 0) {
+        this.paintBackgroundSurface(ctx, canvasW, canvasH, state, null);
+        return;
+      }
+
       const cacheKey = `${canvasW}x${canvasH}|${bg.kind}|${bg.mediaUrl || ''}|${bg.color}|${bg.gradient?.join(',') || ''}|${bg.blur}|${bg.dim}|${imgReady ? 1 : 0}`;
 
       if (this.bgCacheKey !== cacheKey) {
@@ -312,7 +331,7 @@ export class StudioCompositor {
   }
 
   private paintBackgroundSurface(
-    ctx: CanvasRenderingContext2D,
+    ctx: AnyCanvas2DContext,
     canvasW: number,
     canvasH: number,
     state: EditorProjectState,
@@ -377,7 +396,7 @@ export class StudioCompositor {
   }
 
   private drawScreenLayer(
-    ctx: CanvasRenderingContext2D,
+    ctx: AnyCanvas2DContext,
     canvasW: number,
     canvasH: number,
     state: EditorProjectState,
@@ -492,7 +511,7 @@ export class StudioCompositor {
   }
 
   private drawSelectionOverlay(
-    ctx: CanvasRenderingContext2D,
+    ctx: AnyCanvas2DContext,
     faceRect: { x: number; y: number; width: number; height: number },
     isDragging: boolean,
   ): void {
@@ -541,7 +560,7 @@ export class StudioCompositor {
   }
 
   private drawScreenSelectionOverlay(
-    ctx: CanvasRenderingContext2D,
+    ctx: AnyCanvas2DContext,
     layout: ScreenLayoutResult,
     isDragging: boolean,
   ): void {

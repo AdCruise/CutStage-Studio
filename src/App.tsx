@@ -48,6 +48,11 @@ import { FacecamSegmenterEngine } from './engine/segmenter';
 import { StudioCompositor, type MediaElementsPool } from './engine/compositor';
 import { exportComposition, type ExportResult } from './engine/exporter';
 import { extractVideoFilmstrip } from './engine/filmstrip';
+import {
+  probeVideoMetadataFast,
+  registerMediaFile,
+  setMediaHasAudio,
+} from './utils/mediaCache';
 import { EditorDock, type DockTab } from './components/EditorDock';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { TimelinePanel, type SelectedTimelineTarget } from './components/TimelinePanel';
@@ -377,19 +382,21 @@ export default function App() {
         const vid = document.createElement('video');
         vid.src = scr.mediaUrl;
         vid.playsInline = true;
-        vid.preload = 'metadata';
+        vid.preload = isPlayingRef.current ? 'auto' : 'metadata';
         vid.muted = scr.muted;
         vid.volume = scr.volume;
         vid.style.width = '2px';
         vid.style.height = '2px';
         mediaHostRef.current?.appendChild(vid);
+        mediaPoolRef.current.screenVideo = vid;
+        mediaPoolRef.current.screenImage = null;
         vid.onloadedmetadata = () => {
           vid.onloadedmetadata = null;
-          vid.preload = 'auto';
-          mediaPoolRef.current.screenVideo = vid;
-          mediaPoolRef.current.screenImage = null;
-          vid.currentTime = Math.min(vid.duration || 0, currentTimeRef.current);
-          if (isPlayingRef.current) vid.play().catch(() => {});
+          vid.currentTime = Math.min(vid.duration || 0, Math.max(0.001, currentTimeRef.current));
+          if (isPlayingRef.current) {
+            vid.preload = 'auto';
+            vid.play().catch(() => {});
+          }
         };
         vid.load();
       }
@@ -398,7 +405,7 @@ export default function App() {
         screenFilmstripAbortRef.current?.abort();
         const controller = new AbortController();
         screenFilmstripAbortRef.current = controller;
-        const thumbCount = Math.max(8, Math.min(16, Math.round((scr.duration || 18) / 4)));
+        const thumbCount = Math.max(6, Math.min(8, Math.round((scr.duration || 18) / 5)));
         extractVideoFilmstrip(scr.mediaUrl, scr.duration || 18, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && partial.length > 0) setScreenThumbs(partial);
         }).catch(() => {});
@@ -429,18 +436,21 @@ export default function App() {
         const vid = document.createElement('video');
         vid.src = fc.mediaUrl;
         vid.playsInline = true;
-        vid.preload = 'metadata';
+        vid.preload = isPlayingRef.current ? 'auto' : 'metadata';
         vid.muted = fc.muted;
         vid.volume = fc.volume;
         vid.style.width = '2px';
         vid.style.height = '2px';
         mediaHostRef.current?.appendChild(vid);
+        mediaPoolRef.current.facecamVideo = vid;
         vid.onloadedmetadata = () => {
           vid.onloadedmetadata = null;
           segmenterRef.current?.resetTemporalHistory();
-          mediaPoolRef.current.facecamVideo = vid;
-          vid.currentTime = Math.min(vid.duration || 0, currentTimeRef.current);
-          if (isPlayingRef.current) vid.play().catch(() => {});
+          vid.currentTime = Math.min(vid.duration || 0, Math.max(0.001, currentTimeRef.current));
+          if (isPlayingRef.current) {
+            vid.preload = 'auto';
+            vid.play().catch(() => {});
+          }
         };
         vid.load();
       }
@@ -449,7 +459,7 @@ export default function App() {
         facecamFilmstripAbortRef.current?.abort();
         const controller = new AbortController();
         facecamFilmstripAbortRef.current = controller;
-        const thumbCount = Math.max(8, Math.min(16, Math.round((fc.duration || 18) / 4)));
+        const thumbCount = Math.max(6, Math.min(8, Math.round((fc.duration || 18) / 5)));
         extractVideoFilmstrip(fc.mediaUrl, fc.duration || 18, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && partial.length > 0) setFacecamThumbs(partial);
         }).catch(() => {});
@@ -573,7 +583,7 @@ export default function App() {
           : canvasRef.current;
 
       if (!isExportingRef.current && targetCanvas && compositor && segmenter) {
-        const ctx = targetCanvas.getContext('2d');
+        const ctx = targetCanvas.getContext('2d', { alpha: false });
         if (ctx) {
           compositor.renderFrame(
             ctx,
@@ -641,6 +651,7 @@ export default function App() {
 
       const atNonLoopEnd = !isLoopActive && mediaDur > 0 && targetSec >= mediaDur - 0.08 && vid.ended;
       if (playing && !atNonLoopEnd) {
+        if (vid.preload !== 'auto') vid.preload = 'auto';
         vid.play().catch(() => {});
       } else {
         vid.pause();
@@ -652,8 +663,12 @@ export default function App() {
 
     if (bv) {
       const bgSrc = getSourceTimeForTimeline(state.background.segments, timelineT);
-      if (playing && bgSrc !== null) bv.play().catch(() => {});
-      else bv.pause();
+      if (playing && bgSrc !== null) {
+        if (bv.preload !== 'auto') bv.preload = 'auto';
+        bv.play().catch(() => {});
+      } else {
+        bv.pause();
+      }
     }
   }, []);
 
@@ -1345,6 +1360,7 @@ export default function App() {
   const handleUploadScreen = useCallback(
     (file: File) => {
       const url = URL.createObjectURL(file);
+      registerMediaFile(url, file);
       const gen = ++screenUploadGenRef.current;
       setScreenUploading(true);
 
@@ -1372,42 +1388,46 @@ export default function App() {
         return;
       }
 
+      const oldSv = mediaPoolRef.current.screenVideo;
+      if (oldSv) {
+        oldSv.pause();
+        oldSv.remove();
+      }
+
       const vid = document.createElement('video');
       vid.src = url;
       vid.playsInline = true;
-      vid.preload = 'metadata';
+      vid.preload = isPlayingRef.current ? 'auto' : 'metadata';
       vid.muted = projectRef.current.screen.muted;
       vid.volume = projectRef.current.screen.volume;
       vid.style.width = '2px';
       vid.style.height = '2px';
       mediaHostRef.current?.appendChild(vid);
+      mediaPoolRef.current.screenVideo = vid;
+      mediaPoolRef.current.screenImage = null;
 
-      const commitLoadedScreen = () => {
+      let committed = false;
+      const commitLoadedScreen = (durHint?: number, wHint?: number, hHint?: number) => {
+        if (committed) return;
+        committed = true;
         setScreenUploading(false);
         if (screenUploadGenRef.current !== gen) {
           vid.pause();
           vid.remove();
           return;
         }
-        const oldSv = mediaPoolRef.current.screenVideo;
-        if (oldSv && oldSv !== vid) {
-          oldSv.pause();
-          oldSv.remove();
-        }
-        vid.preload = 'auto';
-        mediaPoolRef.current.screenVideo = vid;
-        mediaPoolRef.current.screenImage = null;
 
-        const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 18;
-        vid.currentTime = Math.min(dur, currentTimeRef.current);
-        if (isPlayingRef.current) vid.play().catch(() => {});
+        const vidDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
+        const dur = durHint && durHint > 0 ? durHint : vidDur ?? 18;
+        const vw = wHint && wHint > 0 ? wHint : vid.videoWidth || 16;
+        const vh = hHint && hHint > 0 ? hHint : vid.videoHeight || 9;
 
         screenThumbsUrlRef.current = url;
         screenFilmstripAbortRef.current?.abort();
         const controller = new AbortController();
         screenFilmstripAbortRef.current = controller;
         setScreenThumbs([]);
-        const thumbCount = Math.max(8, Math.min(16, Math.round(dur / 4)));
+        const thumbCount = Math.max(6, Math.min(8, Math.round(dur / 5)));
         extractVideoFilmstrip(url, dur, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && screenUploadGenRef.current === gen && partial.length > 0) {
             setScreenThumbs(partial);
@@ -1436,16 +1456,40 @@ export default function App() {
               trimStart: 0,
               trimEnd: dur,
               segments: [{ id: `scr_${Date.now()}`, start: 0, end: dur, sourceStart: 0 }],
-              aspect: (vid.videoWidth || 16) / Math.max(1, vid.videoHeight || 9),
+              aspect: vw / Math.max(1, vh),
             },
           };
         }, 'instant');
       };
 
+      // Instant ~5-15ms container metadata probe via BlobSource slice reads
+      probeVideoMetadataFast(file).then((probe) => {
+        if (screenUploadGenRef.current !== gen) return;
+        if (probe) {
+          setMediaHasAudio(url, probe.hasAudio);
+          if (probe.duration && probe.width > 0 && probe.height > 0) {
+            commitLoadedScreen(probe.duration, probe.width, probe.height);
+          }
+        }
+      });
+
       vid.onloadedmetadata = () => {
         vid.onloadedmetadata = null;
+        if (screenUploadGenRef.current !== gen) return;
+        const vidDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 18;
+        // Paint frame 0 cleanly while paused without eager whole-file preload
+        try {
+          vid.currentTime = Math.min(vidDur, Math.max(0.001, currentTimeRef.current));
+        } catch {
+          // ignore
+        }
+        if (isPlayingRef.current) {
+          vid.preload = 'auto';
+          vid.play().catch(() => {});
+        }
+
+        if (committed) return;
         if (!Number.isFinite(vid.duration) || vid.duration <= 0) {
-          // Probe duration quickly for un-indexed WebM screen recordings without stalling
           const onDurFix = () => {
             vid.removeEventListener('durationchange', onDurFix);
             vid.currentTime = 0;
@@ -1460,7 +1504,7 @@ export default function App() {
           }
           setTimeout(() => {
             vid.removeEventListener('durationchange', onDurFix);
-            if (screenUploadGenRef.current === gen && mediaPoolRef.current.screenVideo !== vid) {
+            if (!committed && screenUploadGenRef.current === gen) {
               commitLoadedScreen();
             }
           }, 260);
@@ -1477,45 +1521,50 @@ export default function App() {
   const handleUploadFacecam = useCallback(
     (file: File) => {
       const url = URL.createObjectURL(file);
+      registerMediaFile(url, file);
       const gen = ++facecamUploadGenRef.current;
       setFaceUploading(true);
+
+      const oldFv = mediaPoolRef.current.facecamVideo;
+      if (oldFv) {
+        oldFv.pause();
+        oldFv.remove();
+      }
 
       const vid = document.createElement('video');
       vid.src = url;
       vid.playsInline = true;
-      vid.preload = 'metadata';
+      vid.preload = isPlayingRef.current ? 'auto' : 'metadata';
       vid.muted = projectRef.current.facecam.muted;
       vid.volume = projectRef.current.facecam.volume;
       vid.style.width = '2px';
       vid.style.height = '2px';
       mediaHostRef.current?.appendChild(vid);
+      mediaPoolRef.current.facecamVideo = vid;
+      segmenterRef.current?.resetTemporalHistory(true);
 
-      const commitLoadedFace = () => {
+      let committed = false;
+      const commitLoadedFace = (durHint?: number, wHint?: number, hHint?: number) => {
+        if (committed) return;
+        committed = true;
         setFaceUploading(false);
         if (facecamUploadGenRef.current !== gen) {
           vid.pause();
           vid.remove();
           return;
         }
-        const oldFv = mediaPoolRef.current.facecamVideo;
-        if (oldFv && oldFv !== vid) {
-          oldFv.pause();
-          oldFv.remove();
-        }
-        vid.preload = 'auto';
-        segmenterRef.current?.resetTemporalHistory();
-        mediaPoolRef.current.facecamVideo = vid;
 
-        const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 18;
-        vid.currentTime = Math.min(dur, currentTimeRef.current);
-        if (isPlayingRef.current) vid.play().catch(() => {});
+        const vidDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
+        const dur = durHint && durHint > 0 ? durHint : vidDur ?? 18;
+        const vw = wHint && wHint > 0 ? wHint : vid.videoWidth || 16;
+        const vh = hHint && hHint > 0 ? hHint : vid.videoHeight || 9;
 
         facecamThumbsUrlRef.current = url;
         facecamFilmstripAbortRef.current?.abort();
         const controller = new AbortController();
         facecamFilmstripAbortRef.current = controller;
         setFacecamThumbs([]);
-        const thumbCount = Math.max(8, Math.min(16, Math.round(dur / 4)));
+        const thumbCount = Math.max(6, Math.min(8, Math.round(dur / 5)));
         extractVideoFilmstrip(url, dur, thumbCount, controller.signal, (partial) => {
           if (!controller.signal.aborted && facecamUploadGenRef.current === gen && partial.length > 0) {
             setFacecamThumbs(partial);
@@ -1544,14 +1593,38 @@ export default function App() {
               trimStart: 0,
               trimEnd: dur,
               segments: [{ id: `fc_${Date.now()}`, start: 0, end: dur, sourceStart: 0 }],
-              aspect: (vid.videoWidth || 16) / Math.max(1, vid.videoHeight || 9),
+              aspect: vw / Math.max(1, vh),
             },
           };
         }, 'instant');
       };
 
+      // Instant ~5-15ms container metadata probe via BlobSource slice reads
+      probeVideoMetadataFast(file).then((probe) => {
+        if (facecamUploadGenRef.current !== gen) return;
+        if (probe) {
+          setMediaHasAudio(url, probe.hasAudio);
+          if (probe.duration && probe.width > 0 && probe.height > 0) {
+            commitLoadedFace(probe.duration, probe.width, probe.height);
+          }
+        }
+      });
+
       vid.onloadedmetadata = () => {
         vid.onloadedmetadata = null;
+        if (facecamUploadGenRef.current !== gen) return;
+        const vidDur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 18;
+        try {
+          vid.currentTime = Math.min(vidDur, Math.max(0.001, currentTimeRef.current));
+        } catch {
+          // ignore
+        }
+        if (isPlayingRef.current) {
+          vid.preload = 'auto';
+          vid.play().catch(() => {});
+        }
+
+        if (committed) return;
         if (!Number.isFinite(vid.duration) || vid.duration <= 0) {
           const onDurFix = () => {
             vid.removeEventListener('durationchange', onDurFix);
@@ -1567,7 +1640,7 @@ export default function App() {
           }
           setTimeout(() => {
             vid.removeEventListener('durationchange', onDurFix);
-            if (facecamUploadGenRef.current === gen && mediaPoolRef.current.facecamVideo !== vid) {
+            if (!committed && facecamUploadGenRef.current === gen) {
               commitLoadedFace();
             }
           }, 260);
@@ -1601,7 +1674,7 @@ export default function App() {
 
   const handleDeleteFacecam = useCallback(() => {
     setSelectedTarget((s) => (s?.track === 'facecam' ? null : s));
-    segmenterRef.current?.resetTemporalHistory();
+    segmenterRef.current?.resetTemporalHistory(true);
     applyProjectEdit(
       (prev) =>
         finalizeTimelineBounds({
@@ -1639,6 +1712,7 @@ export default function App() {
   const applyBackgroundImageFile = useCallback(
     (file: File, labelPrefix?: string) => {
       const url = URL.createObjectURL(file);
+      registerMediaFile(url, file);
       if (file.type.startsWith('video/')) {
         applyProjectEdit(
           (prev) => ({
